@@ -13,11 +13,10 @@ export interface NodeChange {
   node: FileNode | null;
 }
 
-/** `data: null` means the page no longer exists (truncated or unlinked). */
 export interface PageChange {
   ino: number;
   idx: number;
-  data: Uint8Array | null;
+  data: Uint8Array;
 }
 
 /** Pages at or past `from` are gone; pages in the same delta are applied after cuts. */
@@ -33,21 +32,22 @@ export interface Delta {
   nodes: NodeChange[];
   cuts: Cut[];
   pages: PageChange[];
+  /** Absent for the empty cluster. */
+  horizon?: Horizon;
 }
 
 const HEADER_LENGTH_BYTES = 4;
 
 /** Layout: u32 header length, JSON header, then raw page bytes back to back. */
-export function encodeDelta(delta: Delta): Uint8Array {
-  const pages = delta.pages.map(({ ino, idx, data }) => [ino, idx, data?.length ?? -1]);
-  const header = new TextEncoder().encode(JSON.stringify({ nodes: delta.nodes, cuts: delta.cuts, pages }));
-  const bodyBytes = delta.pages.reduce((sum, page) => sum + (page.data?.length ?? 0), 0);
+export function encodeDelta({ pages, ...rest }: Delta): Uint8Array {
+  const index = pages.map(({ ino, idx, data }) => [ino, idx, data.length]);
+  const header = new TextEncoder().encode(JSON.stringify({ ...rest, pages: index }));
+  const bodyBytes = pages.reduce((sum, { data }) => sum + data.length, 0);
   const out = new Uint8Array(HEADER_LENGTH_BYTES + header.length + bodyBytes);
   new DataView(out.buffer).setUint32(0, header.length);
   out.set(header, HEADER_LENGTH_BYTES);
   let at = HEADER_LENGTH_BYTES + header.length;
-  for (const { data } of delta.pages) {
-    if (!data) continue;
+  for (const { data } of pages) {
     out.set(data, at);
     at += data.length;
   }
@@ -59,10 +59,16 @@ export function decodeDelta(bytes: Uint8Array): Delta {
   let at = HEADER_LENGTH_BYTES + headerLength;
   const header = JSON.parse(new TextDecoder().decode(bytes.subarray(HEADER_LENGTH_BYTES, at)));
   const pages = header.pages.map(([ino, idx, length]: [number, number, number]) => {
-    if (length < 0) return { ino, idx, data: null };
     const data = bytes.subarray(at, at + length);
     at += length;
     return { ino, idx, data };
   });
-  return { nodes: header.nodes, cuts: header.cuts, pages };
+  return { ...header, pages };
+}
+
+/** Deltas of at most `maxPages` pages each that, applied in order, equal `delta`. */
+export function splitDelta({ pages, ...rest }: Delta, maxPages: number): Delta[] {
+  const parts: Delta[] = [{ ...rest, pages: pages.slice(0, maxPages) }];
+  for (let at = maxPages; at < pages.length; at += maxPages) parts.push({ nodes: [], cuts: [], pages: pages.slice(at, at + maxPages) });
+  return parts;
 }

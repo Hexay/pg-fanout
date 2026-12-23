@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { before, test } from "node:test";
+import { test } from "node:test";
 import { localReader, localWriter, seededLog } from "./local.ts";
 
 const CHECKSUM = "select count(*)::int as n, coalesce(sum(hashtext(t::text)), 0)::text as sum from t";
@@ -28,46 +28,37 @@ const STEPS = [
   "update t set w = w + 1",
 ];
 
-let log: ReturnType<typeof seededLog>;
-const expected = new Map<number, { rows: unknown; catalog: unknown }>();
-
-before(async () => {
-  log = seededLog();
+test("every kind of change reaches running, lagging and new readers exactly", async () => {
+  const log = seededLog();
   const { pg, write } = await localWriter(log);
   await write("create table t (id int primary key, v text); create index on t (v)");
-  for (const step of STEPS) {
-    const { version } = await write(step);
-    expected.set(version, { rows: (await pg.query(CHECKSUM)).rows[0], catalog: (await pg.query(CATALOG)).rows[0] });
-  }
-  await pg.close();
-});
-
-test("a running reader moved step by step sees exactly each commit", async () => {
-  const reader = await localReader(log, 2);
-  for (const [version, { rows, catalog }] of expected) {
-    reader.moveTo(version);
-    for (const scans of ["on", "off"]) {
-      await reader.pg.query(`set enable_seqscan = ${scans}`);
-      assert.deepEqual((await reader.pg.query(CHECKSUM)).rows[0], rows, `version ${version}, seqscan ${scans}`);
+  const [steady, lagging] = [await localReader(log), await localReader(log)];
+  await lagging.pg.query(CHECKSUM);
+  for (const [i, step] of STEPS.entries()) {
+    await write(step);
+    if (i % 6 === 5) log.fold({ keep: 0 });
+    steady.follow();
+    const readers = [steady];
+    if (i % 5 === 4) {
+      lagging.follow();
+      readers.push(lagging, await localReader(log));
     }
-    assert.deepEqual((await reader.pg.query(CATALOG)).rows[0], catalog, `catalog at version ${version}`);
+    for (const query of [CHECKSUM, CATALOG]) {
+      const expected = (await pg.query(query)).rows[0];
+      for (const [who, reader] of readers.entries()) {
+        for (const scans of ["on", "off"]) {
+          await reader.pg.query(`set enable_seqscan = ${scans}`);
+          assert.deepEqual((await reader.pg.query(query)).rows[0], expected, `reader ${who}, seqscan ${scans}, after: ${step}`);
+        }
+      }
+    }
   }
-  assert.deepEqual((await reader.pg.query("select f() as n")).rows, [{ n: 500 }]);
-});
-
-test("a reader can skip versions, and one started late agrees", async () => {
-  const skipping = await localReader(log, 2);
-  await skipping.pg.query(CHECKSUM);
-  const picked = [...expected].filter((_, i) => i % 5 === 4);
-  for (const [version, { rows }] of picked) {
-    skipping.moveTo(version);
-    assert.deepEqual((await skipping.pg.query(CHECKSUM)).rows[0], rows, `skipping to ${version}`);
-    const late = await localReader(log, version);
-    assert.deepEqual((await late.pg.query(CHECKSUM)).rows[0], rows, `booted at ${version}`);
-  }
+  assert.deepEqual((await steady.pg.query("select f() as n")).rows, [{ n: 500 }]);
 });
 
 test("a reader cannot write, even if asked nicely", async () => {
+  const log = seededLog();
+  await (await localWriter(log)).write("create table t (id int primary key, v text); create sequence s");
   const { pg, fs } = await localReader(log);
   await pg.query(CHECKSUM);
   await pg.exec("set default_transaction_read_only = off");
@@ -86,8 +77,8 @@ test("hundreds of refreshes do not grow memory", async () => {
   const heap = () => reader.pg.Module.HEAPU8.length;
   let settled = 0;
   for (let i = 1; i <= 300; i++) {
-    const { version } = await write(`update t set v = '${i}' where id = ${i}`);
-    reader.moveTo(version);
+    await write(`update t set v = '${i}' where id = ${i}`);
+    reader.follow();
     assert.deepEqual((await reader.pg.query("select v from t where id = $1", [i])).rows, [{ v: String(i) }]);
     if (i === 50) settled = heap();
   }

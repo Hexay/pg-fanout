@@ -1,10 +1,12 @@
 import { DurableObject } from "cloudflare:workers";
 import template from "../engine/template.bin";
-import { decodeDelta, type Delta, type Horizon } from "./delta";
-import { DurableSql } from "./sql-base";
-import { type PageCursor, VersionLog } from "./version-log";
+import { decodeDelta, type Delta } from "./delta";
+import { FOLD_LIMITS } from "./settings";
+import { DurableSql } from "./sql";
+import { type PullCursor, VersionLog } from "./version-log";
 
 const TEMPLATE_EPOCH = 0;
+const KEEP_NOTHING = { above: 0, keep: 0 };
 
 async function readTemplate(): Promise<Delta> {
   const unzipped = new Blob([template]).stream().pipeThrough(new DecompressionStream("gzip"));
@@ -15,32 +17,46 @@ async function readTemplate(): Promise<Delta> {
 export class PageStore extends DurableObject<Env> {
   private log: VersionLog;
   private sql: DurableSql;
+  private folding = false;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
-    this.sql = new DurableSql(ctx.storage.sql);
-    this.log = new VersionLog(this.sql.exec);
+    this.sql = new DurableSql(ctx.storage);
+    this.log = new VersionLog(this.sql);
     ctx.blockConcurrencyWhile(async () => {
       if (this.log.head() > 0) return;
-      const empty = await readTemplate();
-      ctx.storage.transactionSync(() => this.log.publish(TEMPLATE_EPOCH, 0, empty));
+      this.log.publish(TEMPLATE_EPOCH, 0, await readTemplate());
+      this.log.fold(KEEP_NOTHING);
     });
   }
 
   acquireEpoch() {
-    return { epoch: this.log.acquireEpoch(), head: this.log.head() };
+    return this.log.acquireEpoch();
   }
 
-  publish(epoch: number, base: number, delta: Delta, horizon: Horizon) {
-    return this.ctx.storage.transactionSync(() => this.log.publish(epoch, base, delta, horizon));
+  publish(epoch: number, base: number, delta: Delta) {
+    const version = this.log.publish(epoch, base, delta);
+    this.foldSoon();
+    return version;
   }
 
-  pull(after: number, upTo?: number, cursor?: PageCursor) {
-    return this.log.pull(after, upTo, cursor);
+  pull(after: number, cursor?: PullCursor) {
+    return this.log.pull(after, cursor);
   }
 
   stats() {
-    const { rowsWritten } = this.sql;
-    return { head: this.log.head(), pageVersions: this.log.storedPages(), bytes: this.ctx.storage.sql.databaseSize, rowsWritten };
+    return { ...this.log.stats(), bytes: this.ctx.storage.sql.databaseSize, rowsWritten: this.sql.rowsWritten };
+  }
+
+  /** After the reply, so that no commit waits for it. */
+  private foldSoon() {
+    if (this.folding || !this.log.isFoldDue(FOLD_LIMITS)) return;
+    this.folding = true;
+    const fold = async () => {
+      await scheduler.wait(0);
+      this.folding = false;
+      this.log.fold(FOLD_LIMITS);
+    };
+    this.ctx.waitUntil(fold());
   }
 }

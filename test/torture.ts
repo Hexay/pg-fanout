@@ -6,6 +6,9 @@ const SECONDS = Number(process.env.SECONDS ?? 35);
 const PORTS = { objects: 8811, process: 8812 };
 const CRASH_POINTS = ["before-publish", "during-publish", "after-publish", "after-apply"];
 
+/** What a client sees when the object or process it was talking to is killed. Anything else is a bug. */
+const KILLED = /crash: |fetch failed|terminated|ECONNRESET|other side closed/;
+
 const pick = <T>(items: T[]) => items[Math.floor(Math.random() * items.length)]!;
 const percentile = (values: number[], p: number) =>
   values.length ? Math.round([...values].sort((a, b) => a - b)[Math.floor((values.length - 1) * p)]!) : "-";
@@ -36,18 +39,19 @@ async function run({ name, server, writers = ["w1"], chaos, expectViolations = f
   ]);
   // The control must be caught by the data checks themselves, not by a reader that fails to boot.
   const caught = bank.violations.length;
+  const unexplained = bank.readErrors.filter((line) => !KILLED.test(line));
   const stored = await bank.checkDurability("r1");
-  const passed = expectViolations ? caught > 0 : bank.violations.length === 0 && bank.reads > 0;
+  const passed = expectViolations ? caught > 0 : bank.violations.length + unexplained.length === 0 && bank.reads > 0;
   console.log(
     `${passed ? "PASS" : "FAIL"} ${name}: ${kills} kills; ${bank.attempted} transfers tried, ${bank.acked.size} acknowledged, ${stored} stored; ` +
-      `${bank.reads} reads ok, ${bank.readErrors.length} read errors; ${bank.violations.length} violations\n` +
+      `${bank.reads} reads ok, ${bank.readErrors.length} read errors (${unexplained.length} unexplained); ${bank.violations.length} violations\n` +
       `     p50/p95 ms: write ${percentile(bank.writeMs, 0.5)}/${percentile(bank.writeMs, 0.95)}, ` +
       `refresh+read ${percentile(bank.refreshMs, 0.5)}/${percentile(bank.refreshMs, 0.95)}, ` +
       `warm read ${percentile(bank.warmReadMs, 0.5)}/${percentile(bank.warmReadMs, 0.95)}; ` +
       `pages/commit ${percentile(bank.publishedPages, 0.5)}/${percentile(bank.publishedPages, 0.95)}`,
   );
   for (const line of [...new Set(bank.violations)].slice(0, 4)) console.log(`     violation: ${line}`);
-  for (const line of [...new Set(bank.readErrors)].slice(0, 3)) console.log(`     read error: ${line.slice(0, 160)}`);
+  for (const line of [...new Set(unexplained)].slice(0, 3)) console.log(`     unexplained read error: ${line.slice(0, 160)}`);
   return passed;
 }
 

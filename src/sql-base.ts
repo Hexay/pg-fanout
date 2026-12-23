@@ -1,77 +1,70 @@
 import type { Delta, FileNode } from "./delta.ts";
+import { keyRange, Overlay, pageKey } from "./overlay.ts";
 import type { PageBase } from "./page-fs.ts";
+import { asBytes, type Sql, toNode } from "./sql.ts";
 
-export type SqlValue = string | number | null | Uint8Array;
-export type Row = Record<string, unknown>;
-export type SqlExec = (query: string, ...bindings: SqlValue[]) => Row[];
-
+/** One integer-keyed row per page, so a page costs one billable row write. */
 const SCHEMA = [
-  "CREATE TABLE IF NOT EXISTS node (path TEXT PRIMARY KEY, ino INTEGER, is_dir INTEGER, mode INTEGER, size INTEGER)",
-  "CREATE TABLE IF NOT EXISTS page (ino INTEGER, idx INTEGER, data BLOB, PRIMARY KEY (ino, idx))",
-  "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value INTEGER)",
+  "CREATE TABLE IF NOT EXISTS page (key INTEGER PRIMARY KEY, data BLOB)",
+  "CREATE TABLE IF NOT EXISTS node (path TEXT PRIMARY KEY, ino INTEGER, is_dir INTEGER, mode INTEGER, size INTEGER) WITHOUT ROWID",
+  "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value INTEGER) WITHOUT ROWID",
 ];
 
-export const asBytes = (value: unknown) => (value instanceof Uint8Array ? value : new Uint8Array(value as ArrayBuffer));
+const SPILL_PAGES = 256;
 
-export const toNode = (row: Row): FileNode => ({
-  ino: Number(row.ino),
-  isDir: Boolean(row.is_dir),
-  mode: Number(row.mode),
-  size: Number(row.size),
-});
-
-/** Counts billable row writes, which the Free plan caps per day for the whole account. */
-export class DurableSql {
-  rowsWritten = 0;
-  private storage: SqlStorage;
-
-  constructor(storage: SqlStorage) {
-    this.storage = storage;
-  }
-
-  exec: SqlExec = (query, ...bindings) => {
-    const cursor = this.storage.exec(query, ...bindings.map((v) => (v instanceof Uint8Array ? (v.slice().buffer as ArrayBuffer) : v)));
-    const rows = cursor.toArray();
-    this.rowsWritten += cursor.rowsWritten;
-    return rows;
-  };
-}
-
-/** One object's local copy of the database at a single version. A cache: the store is the truth. */
+/**
+ * One object's local copy of the database at a single version.
+ * It is a cache of the store, so recent changes stay in memory: after a restart they are pulled again.
+ */
 export class SqlBase implements PageBase {
-  private sql: SqlExec;
+  private sql: Sql;
+  private recent = new Overlay();
+  private current: number;
 
-  constructor(sql: SqlExec) {
+  constructor(sql: Sql) {
     this.sql = sql;
-    for (const statement of SCHEMA) sql(statement);
+    for (const statement of SCHEMA) sql.exec(statement);
+    this.current = Number(sql.exec("SELECT value FROM meta WHERE key = 'version'")[0]?.value ?? 0);
   }
 
   version() {
-    return Number(this.sql("SELECT value FROM meta WHERE key = 'version'")[0]?.value ?? 0);
+    return this.current;
   }
 
-  setVersion(version: number) {
-    this.sql("INSERT OR REPLACE INTO meta VALUES ('version', ?)", version);
-  }
-
-  *nodes(): Iterable<[string, FileNode]> {
-    for (const row of this.sql("SELECT * FROM node ORDER BY path")) yield [String(row.path), toNode(row)];
+  nodes(): Iterable<[string, FileNode]> {
+    const nodes = new Map(this.sql.exec("SELECT * FROM node").map((row) => [String(row.path), toNode(row)]));
+    for (const [path, node] of this.recent.nodes) node ? nodes.set(path, node) : nodes.delete(path);
+    return nodes;
   }
 
   readPage(ino: number, idx: number) {
-    const [row] = this.sql("SELECT data FROM page WHERE ino = ? AND idx = ?", ino, idx);
+    const recent = this.recent.page(ino, idx);
+    if (recent !== undefined) return recent ?? undefined;
+    const [row] = this.sql.exec("SELECT data FROM page WHERE key = ?", pageKey(ino, idx));
     return row && asBytes(row.data);
   }
 
-  apply({ nodes, cuts, pages }: Delta) {
-    for (const { path, node } of nodes) {
-      if (node) this.sql("INSERT OR REPLACE INTO node VALUES (?, ?, ?, ?, ?)", path, node.ino, Number(node.isDir), node.mode, node.size);
-      else this.sql("DELETE FROM node WHERE path = ?", path);
-    }
-    for (const { ino, from } of cuts) this.sql("DELETE FROM page WHERE ino = ? AND idx >= ?", ino, from);
-    for (const { ino, idx, data } of pages) {
-      if (data) this.sql("INSERT OR REPLACE INTO page VALUES (?, ?, ?)", ino, idx, data);
-      else this.sql("DELETE FROM page WHERE ino = ? AND idx = ?", ino, idx);
-    }
+  /**
+   * Leave `version` out for all but the last part of a pull. If a restart cuts the pull short, the saved version
+   * is still the old one, and pulling from it again repairs any pages that were already saved.
+   */
+  apply(delta: Delta, version?: number) {
+    this.recent.apply(delta);
+    if (version !== undefined) this.current = version;
+    if (this.recent.pageCount() >= SPILL_PAGES) this.spill(version);
+  }
+
+  private spill(version?: number) {
+    const { nodes, cuts, pages } = this.recent.toDelta();
+    this.sql.transaction(() => {
+      for (const { path, node } of nodes) {
+        if (node) this.sql.exec("INSERT OR REPLACE INTO node VALUES (?, ?, ?, ?, ?)", path, node.ino, Number(node.isDir), node.mode, node.size);
+        else this.sql.exec("DELETE FROM node WHERE path = ?", path);
+      }
+      for (const { ino, from } of cuts) this.sql.exec("DELETE FROM page WHERE key >= ? AND key < ?", ...keyRange(ino, from));
+      for (const { ino, idx, data } of pages) this.sql.exec("INSERT OR REPLACE INTO page VALUES (?, ?)", pageKey(ino, idx), data);
+      if (version !== undefined) this.sql.exec("INSERT OR REPLACE INTO meta VALUES ('version', ?)", version);
+    });
+    this.recent.clear();
   }
 }

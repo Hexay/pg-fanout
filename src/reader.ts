@@ -53,11 +53,11 @@ export class Reader extends Replica {
 
   /** Queries keep running on the old snapshot until the changes are here, unless they are too big to hold. */
   private async follow() {
-    const part = await this.fetchPart(this.base.version());
+    const part = await this.fetchPart();
     await this.exclusive(async () => {
       if (!part.next) {
-        this.applyPart(part);
-        this.show(part.horizon);
+        this.base.apply(part.delta, part.version);
+        this.show(part.delta.horizon);
         return;
       }
       // If this pull fails halfway, the files match no snapshot, so this Postgres must already be gone.

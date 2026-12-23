@@ -1,7 +1,8 @@
 import { PGlite } from "@electric-sql/pglite";
 import { BaseFilesystem, type FsStats } from "@electric-sql/pglite/basefs";
 import { FsError, normalize, parentOf } from "./paths.ts";
-import { type Cut, type Delta, type FileNode, PAGE_BYTES } from "./delta.ts";
+import { type Delta, type FileNode, PAGE_BYTES } from "./delta.ts";
+import { Overlay } from "./overlay.ts";
 
 /** Where committed pages come from. Reads must be synchronous: Postgres cannot await. */
 export interface PageBase {
@@ -17,11 +18,9 @@ const S_IFDIR = 0o040000;
 const S_IFREG = 0o100000;
 const PERMISSION_BITS = 0o7777;
 const STAT_BLOCK_BYTES = 512;
-const MAX_PAGES_PER_FILE = 2 ** 20;
 const EPOCH_START = 0;
 
 const byteView = (view: ArrayBufferView) => new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
-const pageKey = (ino: number, idx: number) => ino * MAX_PAGES_PER_FILE + idx;
 
 /**
  * PGlite filesystem that keeps every change in an in-memory overlay above a read-only base.
@@ -32,9 +31,8 @@ export class PageFS extends BaseFilesystem {
   private memory?: WebAssembly.Memory;
   private files = new Map<string, FileNode>();
   private children = new Map<string, Set<string>>();
-  private dirtyPages = new Map<number, { ino: number; idx: number; data: Uint8Array }>();
+  private changes = new Overlay();
   private dirtyPaths = new Set<string>();
-  private cuts = new Map<number, number>();
   private fds = new Map<number, FileNode>();
   private nextFd = 1;
   private nextIno = 1;
@@ -49,13 +47,13 @@ export class PageFS extends BaseFilesystem {
 
   /** Forgets every change and shows the base as it is now. Open files must not be used afterwards. */
   reset() {
-    for (const state of [this.files, this.children, this.dirtyPages, this.dirtyPaths, this.cuts]) state.clear();
+    for (const state of [this.files, this.children, this.changes, this.dirtyPaths]) state.clear();
     for (const [path, node] of this.base.nodes()) this.attach(path, { ...node });
     if (!this.files.has("/")) this.addNode("/", { isDir: true, mode: S_IFDIR | 0o700 });
   }
 
   hasChanges() {
-    return this.dirtyPages.size + this.dirtyPaths.size + this.cuts.size > 0;
+    return this.dirtyPaths.size > 0 || !this.changes.isEmpty();
   }
 
   override async init(pg: PGlite, options: EmscriptenOptions) {
@@ -67,14 +65,10 @@ export class PageFS extends BaseFilesystem {
 
   /** Everything that changed since the last call. The base must apply it before Postgres runs again. */
   takeDelta(): Delta {
-    const delta: Delta = {
-      nodes: [...this.dirtyPaths].map((path) => ({ path, node: this.copyOf(path) })),
-      cuts: [...this.cuts].map(([ino, from]): Cut => ({ ino, from })),
-      pages: [...this.dirtyPages.values()],
-    };
+    for (const path of this.dirtyPaths) this.changes.nodes.set(path, this.copyOf(path));
+    const delta = this.changes.toDelta();
     this.dirtyPaths.clear();
-    this.cuts.clear();
-    this.dirtyPages.clear();
+    this.changes.clear();
     return delta;
   }
 
@@ -217,34 +211,31 @@ export class PageFS extends BaseFilesystem {
   }
 
   private readPage(ino: number, idx: number) {
-    const dirty = this.dirtyPages.get(pageKey(ino, idx));
-    if (dirty) return dirty.data;
-    return idx < (this.cuts.get(ino) ?? Infinity) ? this.base.readPage(ino, idx) : undefined;
+    const changed = this.changes.page(ino, idx);
+    return changed === undefined ? this.base.readPage(ino, idx) : (changed ?? undefined);
   }
 
   private writablePage(ino: number, idx: number, overwritten: boolean): Uint8Array {
-    const key = pageKey(ino, idx);
-    const dirty = this.dirtyPages.get(key);
-    if (dirty) return dirty.data;
+    const changed = this.changes.page(ino, idx);
+    if (changed) return changed;
     const data = new Uint8Array(PAGE_BYTES);
     const current = overwritten ? undefined : this.readPage(ino, idx);
     if (current) data.set(current);
-    this.dirtyPages.set(key, { ino, idx, data });
+    this.changes.setPage(ino, idx, data);
     return data;
   }
 
   private cut(ino: number, length: number) {
     const keep = Math.ceil(length / PAGE_BYTES);
     if (length % PAGE_BYTES) this.writablePage(ino, keep - 1, false).fill(0, length % PAGE_BYTES);
-    this.cuts.set(ino, Math.min(keep, this.cuts.get(ino) ?? Infinity));
-    for (const [key, page] of this.dirtyPages) if (page.ino === ino && page.idx >= keep) this.dirtyPages.delete(key);
+    this.changes.cut(ino, keep);
   }
 
   private addNode(path: string, { isDir, mode }: Pick<FileNode, "isDir" | "mode">): FileNode {
     if (path !== "/" && !this.files.has(parentOf(path))) throw new FsError("ENOENT", parentOf(path));
     const node = { ino: this.nextIno, isDir, mode, size: 0 };
     // An inode number can be reused after a restart; hide whatever the base still holds for it.
-    if (!isDir) this.cuts.set(node.ino, 0);
+    if (!isDir) this.changes.cut(node.ino, 0);
     this.attach(path, node);
     this.dirtyPaths.add(path);
     return node;

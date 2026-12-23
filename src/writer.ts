@@ -44,9 +44,9 @@ export class Writer extends Replica {
   }
 
   private async takeOver() {
-    const { epoch, head } = await this.store.acquireEpoch();
-    this.epoch = epoch;
-    await this.pull(head);
+    // Fences off any other writer first, so the version pulled next stays the newest.
+    this.epoch = await this.store.acquireEpoch();
+    await this.pull();
     return this.startPostgres();
   }
 
@@ -59,11 +59,11 @@ export class Writer extends Replica {
     // A commit always writes WAL, so an untouched file system means nothing was committed.
     if (!this.fs!.hasChanges()) return { version: this.base.version(), publishedPages: 0 };
     const horizon = flushPages(pg);
-    const delta = this.fs!.takeDelta();
+    const delta = { ...this.fs!.takeDelta(), horizon };
     this.maybeCrash("before-publish");
     let version: number;
     try {
-      const publishing = this.store.publish(this.epoch, this.base.version(), delta, horizon);
+      const publishing = this.store.publish(this.epoch, this.base.version(), delta);
       if (this.crashAt === "during-publish") await Promise.race([publishing, scheduler.wait(Math.random() * 3)]);
       this.maybeCrash("during-publish");
       version = await publishing;
@@ -73,10 +73,7 @@ export class Writer extends Replica {
       throw error;
     }
     this.maybeCrash("after-publish");
-    this.ctx.storage.transactionSync(() => {
-      this.base.apply(delta);
-      this.base.setVersion(version);
-    });
+    this.base.apply(delta, version);
     this.maybeCrash("after-apply");
     return { version, publishedPages: delta.pages.length };
   }

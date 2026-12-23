@@ -1,0 +1,118 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import type { Delta, Horizon } from "../src/delta.ts";
+import { SqlBase } from "../src/sql-base.ts";
+import { VersionLog } from "../src/version-log.ts";
+import { memorySql, pullInto } from "./local.ts";
+
+// No Postgres here: random commits, folds and pulls, checked against a plain in-memory model.
+const FILES = 12;
+const PAGES = 90;
+const RUNS = 12;
+const ROUNDS = 120;
+
+/** Deterministic, so a failure can be replayed from its seed. */
+function randomFrom(seed: number) {
+  let state = seed;
+  return (below: number) => {
+    state = (state * 1103515245 + 12345) % 2 ** 31;
+    return Math.floor((state / 2 ** 31) * below);
+  };
+}
+
+class Model {
+  pages = new Map<string, number>();
+  nodes = new Map<string, number>();
+  horizon?: Horizon;
+  private stamp = 0;
+
+  randomDelta(random: (below: number) => number): Delta {
+    this.horizon = [0, ++this.stamp, 0, 0];
+    const delta: Delta = { nodes: [], cuts: [], pages: [], horizon: this.horizon };
+    if (random(4) === 0) this.cut(delta, 1 + random(FILES), random(PAGES));
+    if (random(6) === 0) this.toggleNode(delta, 1 + random(FILES));
+    const count = random(10) === 0 ? 400 : random(12);
+    const touched = new Map(Array.from({ length: count }, () => [`${1 + random(FILES)}/${random(PAGES)}`, 0]));
+    for (const key of touched.keys()) {
+      const [ino, idx] = key.split("/").map(Number) as [number, number];
+      const value = ++this.stamp;
+      delta.pages.push({ ino, idx, data: new Uint8Array(new Uint32Array([value]).buffer) });
+      this.pages.set(key, value);
+    }
+    return delta;
+  }
+
+  check(base: SqlBase, context: string) {
+    for (let ino = 1; ino <= FILES; ino++) {
+      for (let idx = 0; idx < PAGES; idx++) {
+        const data = base.readPage(ino, idx);
+        const value = data?.length ? new Uint32Array(data.slice().buffer)[0] : undefined;
+        assert.equal(value, this.pages.get(`${ino}/${idx}`), `page ${ino}/${idx}, ${context}`);
+      }
+    }
+    const nodes = new Map([...base.nodes()].map(([path, { size }]) => [path, size]));
+    assert.deepEqual(new Map([...nodes].sort()), new Map([...this.nodes].sort()), `nodes, ${context}`);
+  }
+
+  private cut(delta: Delta, ino: number, from: number) {
+    delta.cuts.push({ ino, from });
+    for (let idx = from; idx < PAGES; idx++) this.pages.delete(`${ino}/${idx}`);
+  }
+
+  private toggleNode(delta: Delta, ino: number) {
+    const path = `/f${ino}`;
+    const size = ++this.stamp;
+    const exists = this.nodes.delete(path);
+    if (!exists) this.nodes.set(path, size);
+    delta.nodes.push({ path, node: exists ? null : { ino, isDir: false, mode: 0, size } });
+  }
+}
+
+test("pulls agree with the model while commits and folds happen between their parts", () => {
+  let interrupted = 0;
+  for (let seed = 1; seed <= RUNS; seed++) {
+    const random = randomFrom(seed);
+    const model = new Model();
+    const log = new VersionLog(memorySql());
+    const storages = [memorySql(), memorySql(), memorySql()];
+    const readers = storages.map((sql) => new SqlBase(sql));
+    const commit = () => log.publish(0, log.head(), model.randomDelta(random));
+    const disturb = () => {
+      interrupted++;
+      if (random(2)) commit();
+      if (random(2)) log.fold({ keep: random(3) * 20_000 });
+    };
+    for (let round = 0; round < ROUNDS; round++) {
+      commit();
+      if (random(8) === 0) log.fold({ keep: random(3) * 20_000 });
+      const who = random(12);
+      if (who >= readers.length) continue;
+      // Sometimes a reader restarts, keeping only what it had saved, or dies in the middle of a pull.
+      if (random(3) === 0) readers[who] = new SqlBase(storages[who]!);
+      if (random(4) === 0) {
+        const { delta, version } = log.pull(readers[who]!.version());
+        readers[who]!.apply(delta, version);
+        readers[who] = new SqlBase(storages[who]!);
+        disturb();
+      }
+      const horizon = pullInto(readers[who]!, log, disturb);
+      assert.deepEqual(horizon, model.horizon, `horizon, seed ${seed}, round ${round}`);
+      assert.deepEqual(pullInto(readers[who]!, log), model.horizon, `horizon when already up to date, seed ${seed}, round ${round}`);
+      assert.equal(readers[who]!.version(), log.head());
+      model.check(readers[who]!, `seed ${seed}, round ${round}, reader ${who}`);
+    }
+  }
+  assert.ok(interrupted > 100, `only ${interrupted} disturbances: the test is not testing much`);
+});
+
+test("commits cost one row, and folding merges rewrites of the same page", () => {
+  const sql = memorySql();
+  const log = new VersionLog(sql);
+  const page = new Uint8Array(8192).fill(1);
+  for (let i = 0; i < 50; i++) log.publish(0, i, { nodes: [], cuts: [], pages: [0, 1, 2].map((idx) => ({ ino: 1, idx, data: page })) });
+  assert.equal(sql.exec("SELECT COUNT(*) AS n FROM log")[0]!.n, 50);
+  log.fold({ keep: 0 });
+  assert.equal(sql.exec("SELECT COUNT(*) AS n FROM log")[0]!.n, 0);
+  assert.equal(sql.exec("SELECT COUNT(*) AS n FROM page")[0]!.n, 3);
+  assert.equal(log.head(), 50);
+});

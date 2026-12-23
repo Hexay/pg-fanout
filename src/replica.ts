@@ -1,9 +1,10 @@
 import type { PGlite, Results } from "@electric-sql/pglite";
 import { DurableObject } from "cloudflare:workers";
-import type { PageCursor, PullPart } from "./version-log";
+import type { PullCursor, PullPart } from "./version-log";
 import { PageFS } from "./page-fs";
 import { bootPostgres, newPostgresMemory } from "./postgres";
-import { DurableSql, SqlBase } from "./sql-base";
+import { DurableSql } from "./sql";
+import { SqlBase } from "./sql-base";
 
 const SABOTAGE_DROP_RATE = 0.2;
 
@@ -30,8 +31,8 @@ export abstract class Replica extends DurableObject<Env> {
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
-    this.sql = new DurableSql(ctx.storage.sql);
-    this.base = new SqlBase(this.sql.exec);
+    this.sql = new DurableSql(ctx.storage);
+    this.base = new SqlBase(this.sql);
   }
 
   /** Test hook: lose some pulled pages, to prove the torture test notices. */
@@ -56,32 +57,20 @@ export abstract class Replica extends DurableObject<Env> {
     return result;
   }
 
-  protected async fetchPart(after: number, version?: number, cursor?: PageCursor) {
-    const part = (await this.store.pull(after, version, cursor)) as PullPart;
+  protected async fetchPart(cursor?: PullCursor) {
+    const part = (await this.store.pull(this.base.version(), cursor)) as PullPart;
     if (this.sabotaged) part.delta.pages = part.delta.pages.filter(() => Math.random() > SABOTAGE_DROP_RATE);
     return part;
   }
 
-  protected applyPart({ delta, next, version }: PullPart) {
-    this.ctx.storage.transactionSync(() => {
-      this.base.apply(delta);
-      if (!next) this.base.setVersion(version);
-    });
-  }
-
-  /**
-   * Brings the base to the store's newest version, or to `version`.
-   * Safe to interrupt: the version only advances after the last part, and parts can be re-applied.
-   */
-  protected async pull(version?: number) {
-    const from = this.base.version();
-    let part = await this.fetchPart(from, version);
-    this.applyPart(part);
-    while (part.next) {
-      part = await this.fetchPart(from, part.version, part.next);
-      this.applyPart(part);
+  /** Brings the base to the store's newest version. Safe to interrupt, see SqlBase.apply. */
+  protected async pull() {
+    for (let cursor: PullCursor | undefined; ; ) {
+      const { delta, next, version } = await this.fetchPart(cursor);
+      this.base.apply(delta, version);
+      if (!next) return delta.horizon;
+      cursor = next;
     }
-    return part.horizon;
   }
 
   protected async startPostgres(extraSettings?: string[]) {
