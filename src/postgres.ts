@@ -1,8 +1,8 @@
 // The Workers shims here are adapted from pgbox (MIT, see tools/LICENSE.pgbox).
 import { PGlite } from "@electric-sql/pglite";
 import pgliteData from "@electric-sql/pglite/dist/pglite.data";
+import pgliteWasm from "@electric-sql/pglite/dist/pglite.wasm";
 import { PRECOMPILED } from "../engine/modules";
-import pgliteWasm from "../engine/pglite.wasm";
 import type { PageFS } from "./page-fs";
 import { MB, POSTGRES_SETTINGS } from "./settings";
 

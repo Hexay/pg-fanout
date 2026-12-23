@@ -1,6 +1,6 @@
 // Adapted from pgbox (MIT, see LICENSE.pgbox). Records the wasm PGlite compiles at run time, which Workers forbid.
 import { createHash } from "node:crypto";
-import { writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { PGlite } from "@electric-sql/pglite";
 
 const OUT_DIR = new URL("../engine/", import.meta.url);
@@ -28,6 +28,7 @@ const pg = await PGlite.create();
 for (const sql of EXERCISE_SQL) await pg.exec(sql);
 await pg.close();
 
+mkdirSync(OUT_DIR, { recursive: true });
 const names = [...captured.keys()].sort();
 for (const name of names) for (const ext of ["wasm", "bin"]) writeFileSync(new URL(`${name}.${ext}`, OUT_DIR), captured.get(name));
 writeFileSync(

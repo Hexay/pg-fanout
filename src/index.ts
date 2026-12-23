@@ -17,7 +17,7 @@ function authorized(request: Request, env: Env) {
  * POST /:db/w:n   SQL body                  -> { rows, version, publishedPages, instance, rowsWritten }
  * POST /:db/r:n   SQL body, ?atLeast=V      -> { rows, version, refreshed, instance, rowsWritten }
  * POST /:db/{w,r}:n/crash  ?at=<CrashPoint> -> kills that object
- * GET  /:db/stats                           -> { head, pageVersions, bytes, rowsWritten }
+ * GET  /:db/stats                           -> { head, folded, foldedPages, logBytes, bytes, rowsWritten }
  */
 async function route(request: Request, env: Env): Promise<unknown> {
   const url = new URL(request.url);

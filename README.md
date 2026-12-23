@@ -4,6 +4,24 @@ An experiment: Postgres on Cloudflare Durable Objects with storage separated fro
 read-only Postgres instances, each in its own object. Deployed only for
 tests (2026-12-23, Free plan), then deleted.
 
+## Try it
+
+Needs Node 22 or newer. Everything runs locally; no Cloudflare account, Docker or compiler.
+
+    git clone https://github.com/Hexay/pg-fanout && cd pg-fanout
+    npm install
+    npm run demo      # one writer and three readers, in about ten seconds
+
+`npm run dev` starts a server to talk to yourself. `w:1` is the writer, `r:1`, `r:2` and so on are readers:
+
+    API=http://localhost:8799/mydb; AUTH='authorization: Bearer dev'
+    curl -H "$AUTH" $API/w:1 -d "create table t (v text); insert into t values ('hello')"   # answers with a version
+    curl -H "$AUTH" "$API/r:1?atLeast=2" -d "select * from t"                               # at that version or newer
+
+To deploy to your own account (the Free plan works, but see the quota note under Commands):
+
+    npx wrangler deploy && npx wrangler secret put API_TOKEN      # closed to everyone until the secret is set
+
 ## How it works
 
     client -> Writer (PGlite) --publish(epoch, base, changed pages)--> PageStore (recent commits + older pages)
@@ -36,17 +54,17 @@ Going over stops every SQLite Durable Object in the account until 00:00 UTC; `RO
 
 Any read error not caused by a deliberate kill fails the torture test. `sabotaged-control` in the torture test drops pages on purpose and passes only if the checks catch it.
 
-## Building the engine
+## Rebuilding the engine
 
+Only needed to change Postgres itself. `npm install` uses `vendor/pglite-fanout.tgz`, a modified PGlite 0.5.10.
 `patches/postgres-pglite.patch` (about 150 lines, mostly `fanout.c`) adds the flush and follow functions to Postgres.
-Check out the sources at the exact commits, since PGlite's JavaScript hard-codes addresses from its own wasm:
+Use the exact commits, since PGlite's JavaScript hard-codes addresses from its own wasm:
 
     git clone https://github.com/electric-sql/postgres-pglite    # at ff7e84124edf, then git apply the patch
     git clone https://github.com/electric-sql/pglite pglite-js   # at tag @electric-sql/pglite@0.5.10
-    npm install
     [BUILD_HOST=host] tools/build-engine.sh ../postgres-pglite   # Docker, a few minutes
-    node tools/bundle-pglite.mjs ../pglite-js                    # installs it over node_modules; redo after npm install
-    npm run engine                                               # memory floor, captured modules, empty cluster
+    node tools/pack-engine.mjs ../pglite-js                      # Python 3; writes vendor/pglite-fanout.tgz
+    npm install file:vendor/pglite-fanout.tgz                    # also updates the checksum in package-lock.json
 
 ## Limits
 
@@ -70,7 +88,14 @@ Check out the sources at the exact commits, since PGlite's JavaScript hard-codes
 
 Each run also forced four writer crashes. The cause of the old restarts was never confirmed; memory is the likely one.
 
-## Credits
+## Licence
 
-The Workers shims and `tools/patch-memory.py` come from [pgbox](https://github.com/aadit2805/pgbox) (MIT, see
-`tools/LICENSE.pgbox`). The engine is [PGlite](https://github.com/electric-sql/pglite).
+MIT, see `LICENSE`, except:
+
+- `vendor/pglite-fanout.tgz` is a modified [PGlite](https://github.com/electric-sql/pglite) (Apache 2.0) containing
+  PostgreSQL (PostgreSQL License). Both licences and a list of changes are inside it.
+- `patches/postgres-pglite.patch` changes PostgreSQL and is under the PostgreSQL License.
+- The Workers shims and `tools/patch-memory.py` come from [pgbox](https://github.com/aadit2805/pgbox) (MIT, see
+  `tools/LICENSE.pgbox`).
+
+Not affiliated with Cloudflare, ElectricSQL or the PostgreSQL project.

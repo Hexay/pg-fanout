@@ -1,18 +1,21 @@
 {
   "name": "pg-fanout",
   "private": true,
+  "license": "MIT",
   "type": "module",
   "scripts": {
-    "engine": "python3 tools/patch-memory.py node_modules/@electric-sql/pglite/dist/pglite.wasm engine/pglite.wasm 512 && node tools/capture-modules.mjs && tsx tools/make-template.ts",
+    "prepare": "npm run engine",
+    "demo": "tsx test/demo.ts",
+    "engine": "node tools/capture-modules.mjs && tsx tools/make-template.ts",
     "typecheck": "wrangler types >/dev/null && tsc --noEmit",
     "test": "tsx --test test/*.test.ts",
-    "dev": "wrangler dev --port 8799",
+    "dev": "wrangler dev --port 8799 --var API_TOKEN:dev",
     "torture": "tsx test/torture.ts",
     "latency": "tsx test/latency.ts",
     "deployed": "tsx test/deployed.ts"
   },
   "dependencies": {
-    "@electric-sql/pglite": "0.5.10"
+    "@electric-sql/pglite": "file:vendor/pglite-fanout.tgz"
   },
   "devDependencies": {
     "@types/emscripten": "^1.41.6",
