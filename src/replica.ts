@@ -1,9 +1,13 @@
-import type { PGlite, Results } from "@electric-sql/pglite";
+import type { PGlite } from "@electric-sql/pglite";
 import { DurableObject } from "cloudflare:workers";
 import type { PullCursor, PullPart } from "./version-log";
-import { PageFS } from "./page-fs";
+import { type PageBase, PageFS } from "./page-fs";
+import type { Delta } from "./delta";
 import { bootPostgres, newPostgresMemory } from "./postgres";
+import { OnDemandBase } from "./on-demand";
+import type { PgBindings } from "./bindings";
 import { DurableSql } from "./sql";
+import type { PageStore } from "./store";
 import { SqlBase } from "./sql-base";
 
 const SABOTAGE_DROP_RATE = 0.2;
@@ -14,12 +18,14 @@ export interface Vitals {
   rowsWritten: number;
 }
 
-export type Rows = Record<string, unknown>[];
-export const lastRows = (results: Results[]) => (results.at(-1)?.rows ?? []) as Rows;
+export interface LocalBase extends PageBase {
+  version(): number;
+  apply(delta: Delta, version?: number, lossy?: boolean): void;
+}
 
 /** What writers and readers share: a local page cache at one version, and a Postgres booted on it. */
-export abstract class Replica extends DurableObject<Env> {
-  protected base: SqlBase;
+export abstract class Replica extends DurableObject<PgBindings> {
+  protected base: LocalBase;
   /** Changes whenever the object is rebuilt, so callers can see restarts nobody asked for. */
   protected instance = crypto.randomUUID().slice(0, 8);
   protected sql: DurableSql;
@@ -29,15 +35,19 @@ export abstract class Replica extends DurableObject<Env> {
   private queue: Promise<unknown> = Promise.resolve();
   private sabotaged = false;
 
-  constructor(ctx: DurableObjectState, env: Env) {
+  constructor(ctx: DurableObjectState, env: PgBindings) {
     super(ctx, env);
     this.sql = new DurableSql(ctx.storage);
-    this.base = new SqlBase(this.sql);
+    this.base = this.newBase();
   }
 
   /** Test hook: lose some pulled pages, to prove the torture test notices. */
   sabotage() {
     this.sabotaged = true;
+  }
+
+  protected newBase(): LocalBase {
+    return new SqlBase(this.sql);
   }
 
   protected vitals() {
@@ -47,7 +57,7 @@ export abstract class Replica extends DurableObject<Env> {
   protected get store() {
     const database = this.ctx.id.name?.split("/")[0];
     if (!database) throw new Error("object must be addressed by name");
-    return this.env.STORE.getByName(database);
+    return this.env.PG_STORE.getByName(database) as DurableObjectStub<PageStore>;
   }
 
   /** Postgres is one session, and its file system must not move under it: one caller at a time. */
@@ -58,7 +68,7 @@ export abstract class Replica extends DurableObject<Env> {
   }
 
   protected async fetchPart(cursor?: PullCursor) {
-    const part = (await this.store.pull(this.base.version(), cursor)) as PullPart;
+    const part = (await this.store.pull(this.base.version(), cursor, this.base instanceof OnDemandBase)) as PullPart;
     if (this.sabotaged) part.delta.pages = part.delta.pages.filter(() => Math.random() > SABOTAGE_DROP_RATE);
     return part;
   }
@@ -66,10 +76,10 @@ export abstract class Replica extends DurableObject<Env> {
   /** Brings the base to the store's newest version. Safe to interrupt, see SqlBase.apply. */
   protected async pull() {
     for (let cursor: PullCursor | undefined; ; ) {
-      const { delta, next, version } = await this.fetchPart(cursor);
-      this.base.apply(delta, version);
-      if (!next) return delta.horizon;
-      cursor = next;
+      const part = await this.fetchPart(cursor);
+      this.base.apply(part.delta, part.version, part.lossy);
+      if (!part.next) return part.delta.horizon;
+      cursor = part.next;
     }
   }
 

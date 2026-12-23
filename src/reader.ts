@@ -1,32 +1,55 @@
 import type { Horizon } from "./delta";
 import { flushPages, followSnapshot } from "./follow";
-import { lastRows, Replica, type Rows, type Vitals } from "./replica";
+import { OnDemandBase } from "./on-demand";
+import { Replica, type Vitals } from "./replica";
 import { READER_SETTINGS } from "./settings";
+import { SqlBase } from "./sql-base";
+import type { PgErrorFields, Rows, Statement } from "./protocol";
+import { pgErrorFields, runStatement } from "./statement";
+
+const FETCH_ATTEMPTS = 4;
+
+export interface Freshness {
+  /** See at least this version. */
+  atLeast?: number;
+  /** See everything committed up to this long before the read. Left out, any age will do. */
+  maxStaleMs?: number;
+}
 
 export interface ReadReply extends Vitals {
   rows: Rows;
   version: number;
   refreshed: boolean;
+  /** By this instance so far, if it reads on demand. */
+  fetchedPages?: number;
+  error?: PgErrorFields;
 }
 
 export class Reader extends Replica {
   private refreshing?: Promise<void>;
+  /** The snapshot holds everything committed before this check of the store began. */
+  private checked = { at: 0, turn: 0 };
+  private turns = 0;
 
-  /** Answers from the current snapshot unless it is older than `atLeast`; then it moves to the newest one. */
-  async read(sql: string, atLeast = 0): Promise<ReadReply> {
-    const refreshed = !this.isAt(atLeast);
-    if (refreshed) await this.refresh();
-    // A refresh that was already under way may have started before `atLeast` existed.
-    if (!this.isAt(atLeast)) await this.refresh();
-    if (!this.isAt(atLeast)) throw new Error(`version ${atLeast} does not exist yet`);
-    return this.exclusive(async () => {
-      const pg = this.pg!;
-      try {
-        return { rows: lastRows(await pg.exec(sql)), version: this.base.version(), refreshed, ...this.vitals() };
-      } finally {
-        if (pg.isInTransaction()) await pg.exec("rollback");
-      }
-    });
+  async read(statement: Statement, { atLeast = 0, maxStaleMs = Infinity }: Freshness = {}): Promise<ReadReply> {
+    // The clock stands still while an object computes, so for "right now" only the order of events counts.
+    const arrival = { at: Date.now(), turn: ++this.turns };
+    const isFresh = () =>
+      this.pg !== undefined &&
+      this.base.version() >= atLeast &&
+      (this.checked.turn > arrival.turn || (maxStaleMs > 0 && arrival.at - this.checked.at <= maxStaleMs));
+    const refreshed = !isFresh();
+    // A refresh that was already under way may have started too early, so it can take a second one.
+    for (let tries = 0; tries < 2 && !isFresh(); tries++) await this.refresh();
+    if (!isFresh()) throw new Error(`version ${atLeast} does not exist yet`);
+    for (let attempt = 1; ; attempt++) {
+      const reply = await this.query(statement);
+      const failure = this.onDemand?.takeFailure();
+      if (!failure) return { ...reply, refreshed, ...this.vitals() };
+      if (attempt === FETCH_ATTEMPTS) throw new Error(`could not fetch pages: ${failure}`);
+      // Usually this snapshot is too old for the store by now. Reads change nothing, so run it again on a new one.
+      await this.refresh();
+    }
   }
 
   /** Test hook. */
@@ -34,29 +57,70 @@ export class Reader extends Replica {
     this.ctx.abort("crash: now");
   }
 
-  private isAt(version: number) {
-    return this.pg !== undefined && this.base.version() >= version;
+  /** A reader named `d…` gets table pages on demand; any other keeps a full copy. */
+  protected override newBase() {
+    if (!this.ctx.id.name?.includes("/d")) return super.newBase();
+    return new OnDemandBase(new SqlBase(this.sql), (...page) => this.store.readPages(...page));
+  }
+
+  private get onDemand() {
+    return this.base instanceof OnDemandBase ? this.base : undefined;
+  }
+
+  private query(statement: Statement) {
+    return this.exclusive(async () => {
+      const pg = this.pg!;
+      let rows: Rows = [];
+      let error: PgErrorFields | undefined;
+      try {
+        rows = await runStatement(pg, statement);
+      } catch (thrown) {
+        error = pgErrorFields(thrown);
+        if (!error) throw thrown;
+      } finally {
+        if (pg.isInTransaction()) await pg.exec("rollback");
+      }
+      return { rows, error, version: this.base.version(), fetchedPages: this.onDemand?.fetchedPages };
+    });
   }
 
   private refresh() {
-    this.refreshing ??= (this.pg ? this.follow() : this.exclusive(() => this.start())).finally(() => {
+    this.refreshing ??= this.check().finally(() => {
       this.refreshing = undefined;
     });
     return this.refreshing;
   }
 
+  private async check() {
+    const started = { at: Date.now(), turn: ++this.turns };
+    await (this.pg ? this.follow() : this.exclusive(() => this.start()));
+    this.checked = started;
+  }
+
   private async start() {
     const horizon = await this.pull();
-    const pg = await this.startPostgres(READER_SETTINGS);
+    const pg = await this.boot();
     this.show(horizon ?? flushPages(pg));
+  }
+
+  /** Booting cannot wait for a page. Only a rewritten catalog can be missing then: get it and boot again. */
+  private async boot() {
+    for (;;) {
+      try {
+        return await this.startPostgres(READER_SETTINGS);
+      } catch (error) {
+        if (!this.onDemand?.isWaiting() || (await this.onDemand.fetchMissing()) !== 0) throw error;
+      }
+    }
   }
 
   /** Queries keep running on the old snapshot until the changes are here, unless they are too big to hold. */
   private async follow() {
     const part = await this.fetchPart();
+    if (part.version === this.base.version()) return;
     await this.exclusive(async () => {
       if (!part.next) {
-        this.base.apply(part.delta, part.version);
+        this.base.apply(part.delta, part.version, part.lossy);
         this.show(part.delta.horizon);
         return;
       }

@@ -1,8 +1,35 @@
 {
   "name": "pg-fanout",
-  "private": true,
+  "version": "0.1.0",
+  "description": "Postgres on Cloudflare Durable Objects, with one writer and many read replicas",
+  "keywords": [
+    "postgres",
+    "cloudflare",
+    "workers",
+    "durable-objects",
+    "pglite",
+    "drizzle"
+  ],
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Hexay/pg-fanout.git"
+  },
   "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./drizzle": {
+      "types": "./dist/drizzle.d.ts",
+      "default": "./dist/drizzle.js"
+    }
+  },
+  "files": [
+    "dist",
+    "docs/licenses.md"
+  ],
   "scripts": {
     "prepare": "npm run engine",
     "demo": "tsx test/demo.ts",
@@ -11,17 +38,28 @@
     "test": "tsx --test test/*.test.ts",
     "dev": "wrangler dev --port 8799 --var API_TOKEN:dev",
     "torture": "tsx test/torture.ts",
+    "on-demand": "tsx test/on-demand.ts",
     "latency": "tsx test/latency.ts",
-    "deployed": "tsx test/deployed.ts"
+    "deployed": "tsx test/deployed.ts",
+    "build": "node tools/build-package.mjs",
+    "prepack": "npm run build",
+    "test:package": "tsx test/package.ts"
   },
-  "dependencies": {
-    "@electric-sql/pglite": "file:vendor/pglite-fanout.tgz"
+  "peerDependencies": {
+    "drizzle-orm": ">=0.44.0"
+  },
+  "peerDependenciesMeta": {
+    "drizzle-orm": {
+      "optional": true
+    }
   },
   "devDependencies": {
+    "@electric-sql/pglite": "file:vendor/pglite-fanout.tgz",
     "@types/emscripten": "^1.41.6",
     "@types/node": "^22",
     "async-mutex": "^0.4.1",
     "buffer": "^6.0.3",
+    "drizzle-orm": "^0.45.4",
     "esbuild": "^0.28.2",
     "tinytar": "^0.1.0",
     "tsx": "^4.23.16",

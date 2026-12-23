@@ -1,39 +1,56 @@
 import type { PGlite } from "@electric-sql/pglite";
+import { splitDelta } from "./delta";
 import { flushPages } from "./follow";
-import { lastRows, Replica, type Rows, type Vitals } from "./replica";
-import { CHECKPOINT_AFTER_WAL_BYTES } from "./settings";
+import { Replica, type Vitals } from "./replica";
+import { CHECKPOINT_AFTER_WAL_BYTES, LARGEST_COMMIT_PAGES, PAGES_PER_CALL } from "./settings";
+import type { PgErrorFields, Rows, Statement } from "./protocol";
+import { pgErrorFields, runStatement } from "./statement";
+import { Transaction } from "./transaction";
 
 export type CrashPoint = "before-publish" | "during-publish" | "after-publish" | "after-apply";
 export interface WriteReply extends Vitals {
   rows: Rows;
   version: number;
   publishedPages: number;
+  /** The request failed. Earlier statements in it may have committed, as `version` shows. */
+  error?: PgErrorFields;
 }
 
 const WAL_SINCE_CHECKPOINT = "select pg_wal_lsn_diff(pg_current_wal_lsn(), redo_lsn)::float8 as bytes from pg_control_checkpoint()";
+const UNFINISHED: PgErrorFields = { message: "a write must end its own transaction; use transaction() to keep one open", code: "25001" };
 
 export class Writer extends Replica {
   private epoch = 0;
   private crashAt?: CrashPoint;
 
-  write(sql: string): Promise<WriteReply> {
+  write(statement: Statement): Promise<WriteReply> {
     return this.exclusive(async () => {
       const pg = this.pg ?? (await this.takeOver());
-      let rows: Rows;
+      let rows: Rows = [];
+      let error: PgErrorFields | undefined;
       try {
-        rows = lastRows(await pg.exec(sql));
-      } catch (error) {
-        // An earlier statement in the batch may have committed, so publish before reporting.
-        if (pg.isInTransaction()) await pg.exec("rollback");
-        await this.publish(pg);
-        throw error;
+        rows = await runStatement(pg, statement);
+      } catch (thrown) {
+        error = pgErrorFields(thrown);
+        if (!error) throw thrown;
       }
       if (pg.isInTransaction()) {
         await pg.exec("rollback");
-        throw new Error("a write must end its own transaction");
+        error ??= UNFINISHED;
       }
-      await this.checkpointIfDue(pg);
-      return { rows, ...(await this.publish(pg)), ...this.vitals() };
+      // Even after an error: an earlier statement in the request may have committed.
+      return { rows, error, ...(await this.publish(pg)), ...this.vitals() };
+    });
+  }
+
+  /** Resolves once no other write is running. Nothing else is written until the transaction ends. */
+  begin(): Promise<Transaction> {
+    return new Promise((resolve, reject) => {
+      this.exclusive(async () => {
+        const pg = this.pg ?? (await this.takeOver());
+        await pg.exec("begin");
+        await new Promise<void>((ended) => resolve(new Transaction(pg, () => this.publish(pg), ended)));
+      }).catch(reject);
     });
   }
 
@@ -58,12 +75,19 @@ export class Writer extends Replica {
   private async publish(pg: PGlite) {
     // A commit always writes WAL, so an untouched file system means nothing was committed.
     if (!this.fs!.hasChanges()) return { version: this.base.version(), publishedPages: 0 };
+    await this.checkpointIfDue(pg);
     const horizon = flushPages(pg);
     const delta = { ...this.fs!.takeDelta(), horizon };
     this.maybeCrash("before-publish");
     let version: number;
     try {
-      const publishing = this.store.publish(this.epoch, this.base.version(), delta);
+      if (delta.pages.length > LARGEST_COMMIT_PAGES) {
+        throw new Error(`this commit changes ${delta.pages.length} pages, and the limit is ${LARGEST_COMMIT_PAGES}; split it into smaller ones`);
+      }
+      const parts = splitDelta(delta, PAGES_PER_CALL);
+      const last = parts.pop()!;
+      for (const part of parts) await this.store.stage(this.epoch, this.base.version(), part);
+      const publishing = this.store.publish(this.epoch, this.base.version(), last);
       if (this.crashAt === "during-publish") await Promise.race([publishing, scheduler.wait(Math.random() * 3)]);
       this.maybeCrash("during-publish");
       version = await publishing;

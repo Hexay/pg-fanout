@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import type { Delta, Horizon } from "../src/delta.ts";
+import { type Delta, type Horizon, splitDelta } from "../src/delta.ts";
 import { SqlBase } from "../src/sql-base.ts";
 import { VersionLog } from "../src/version-log.ts";
 import { memorySql, pullInto } from "./local.ts";
@@ -70,13 +70,32 @@ class Model {
 
 test("pulls agree with the model while commits and folds happen between their parts", () => {
   let interrupted = 0;
+  let oldPages = 0;
   for (let seed = 1; seed <= RUNS; seed++) {
     const random = randomFrom(seed);
     const model = new Model();
     const log = new VersionLog(memorySql());
     const storages = [memorySql(), memorySql(), memorySql()];
     const readers = storages.map((sql) => new SqlBase(sql));
-    const commit = () => log.publish(0, log.head(), model.randomDelta(random));
+    const snapshots = new Map<number, Map<string, number>>();
+    const commit = () => {
+      const parts = splitDelta(model.randomDelta(random), random(3) ? 1000 : 40);
+      const last = parts.pop()!;
+      for (const part of parts) log.stage(0, log.head(), part);
+      const version = log.publish(0, log.head(), last);
+      snapshots.set(version, new Map(model.pages));
+    };
+    const checkOldPages = () => {
+      const version = Math.max(1, log.head() - random(12));
+      const [ino, from, count] = [1 + random(FILES), random(PAGES), 1 + random(PAGES)];
+      const pages = log.readPages(version, ino, from, count);
+      assert.equal(pages === undefined, version < log.stats().folded);
+      pages?.forEach((data, i) => {
+        const value = data ? new Uint32Array(data.slice().buffer)[0] : undefined;
+        assert.equal(value, snapshots.get(version)!.get(`${ino}/${from + i}`), `page ${ino}/${from + i} at ${version}, seed ${seed}`);
+        oldPages++;
+      });
+    };
     const disturb = () => {
       interrupted++;
       if (random(2)) commit();
@@ -85,6 +104,7 @@ test("pulls agree with the model while commits and folds happen between their pa
     for (let round = 0; round < ROUNDS; round++) {
       commit();
       if (random(8) === 0) log.fold({ keep: random(3) * 20_000 });
+      checkOldPages();
       const who = random(12);
       if (who >= readers.length) continue;
       // Sometimes a reader restarts, keeping only what it had saved, or dies in the middle of a pull.
@@ -102,6 +122,7 @@ test("pulls agree with the model while commits and folds happen between their pa
       model.check(readers[who]!, `seed ${seed}, round ${round}, reader ${who}`);
     }
   }
+  assert.ok(oldPages > 10_000, `only ${oldPages} old pages checked`);
   assert.ok(interrupted > 100, `only ${interrupted} disturbances: the test is not testing much`);
 });
 
@@ -115,4 +136,16 @@ test("commits cost one row, and folding merges rewrites of the same page", () =>
   assert.equal(sql.exec("SELECT COUNT(*) AS n FROM log")[0]!.n, 0);
   assert.equal(sql.exec("SELECT COUNT(*) AS n FROM page")[0]!.n, 3);
   assert.equal(log.head(), 50);
+});
+
+test("a commit abandoned halfway leaves nothing behind", () => {
+  const log = new VersionLog(memorySql());
+  const part = (idx: number, value: number): Delta => ({ nodes: [], cuts: [], pages: [{ ino: 1, idx, data: new Uint8Array(8192).fill(value) }] });
+  const first = log.acquireEpoch();
+  log.stage(first, 0, part(0, 1));
+  assert.equal(log.head(), 0);
+  const second = log.acquireEpoch();
+  assert.throws(() => log.publish(first, 0, part(1, 1)), /fenced off/);
+  log.publish(second, 0, part(1, 2));
+  assert.deepEqual(log.readPages(1, 1, 0, 2)!.map((page) => page?.[0]), [undefined, 2]);
 });

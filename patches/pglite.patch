@@ -1,0 +1,100 @@
+diff --git a/packages/pglite/src/pglite.ts b/packages/pglite/src/pglite.ts
+index 6d28c74..3276b91 100644
+--- a/packages/pglite/src/pglite.ts
++++ b/packages/pglite/src/pglite.ts
+@@ -144,6 +144,7 @@ export class PGlite
+   #popen_fn: number = -1
+   #pclose_fn: number = -1
+   externalCommandStreamFd: number | null = null
++  #suspendableMainLoop?: () => Promise<void>
+   #running: boolean = false
+ 
+   static readonly defaultStartParams = [
+@@ -372,10 +373,20 @@ export class PGlite
+       },
+       instantiateWasm: (imports, successCallback) => {
+         const moduleUrl = new URL('../release/pglite.wasm', import.meta.url)
++        const wasm = WebAssembly as any
++        const fetchPages = emscriptenOpts.fanoutFetch
++        imports.fanout = {
++          fetch: fetchPages ? new wasm.Suspending(fetchPages) : () => -1,
++        }
+ 
+         pglUtils
+           .instantiateWasm(imports, moduleUrl, options.pgliteWasmModule)
+           .then(({ instance, module }) => {
++            if (fetchPages) {
++              this.#suspendableMainLoop = wasm.promising(
++                instance.exports.PostgresMainLoopOnce,
++              )
++            }
+             // @ts-ignore wrong type in Emscripten typings
+             successCallback(instance, module)
+           })
+@@ -907,7 +918,42 @@ export class PGlite
+    * @param message The postgres wire protocol message to execute
+    * @returns The direct message data response produced by Postgres
+    */
+-  execProtocolRawSync(message: Uint8Array) {
++  execProtocolRawSync(message: Uint8Array): Uint8Array {
++    const steps = this.#execProtocolSteps(message)
++    let step = steps.next()
++    while (!step.done) {
++      let failure: { error: unknown } | undefined
++      try {
++        this.mod!._PostgresMainLoopOnce()
++      } catch (error) {
++        failure = { error }
++      }
++      step = failure ? steps.throw(failure.error) : steps.next()
++    }
++    return step.value
++  }
++
++  /** Like execProtocolRawSync, but Postgres may wait for pages in the middle of a query. */
++  async #execProtocolRawSuspendable(
++    message: Uint8Array,
++    mainLoop: () => Promise<void>,
++  ): Promise<Uint8Array> {
++    const steps = this.#execProtocolSteps(message)
++    let step = steps.next()
++    while (!step.done) {
++      let failure: { error: unknown } | undefined
++      try {
++        await mainLoop()
++      } catch (error) {
++        failure = { error }
++      }
++      step = failure ? steps.throw(failure.error) : steps.next()
++    }
++    return step.value
++  }
++
++  /** Yields each time the caller must run PostgresMainLoopOnce. */
++  *#execProtocolSteps(message: Uint8Array): Generator<void, Uint8Array, void> {
+     const mod = this.mod!
+ 
+     this.#readOffset = 0
+@@ -945,7 +991,7 @@ export class PGlite
+         let sp: number
+         try {
+           sp = mod.stackSave()
+-          mod._PostgresMainLoopOnce()
++          yield
+         } catch (e: any) {
+           mod.stackRestore(sp!)
+           // we catch here only the "known" exceptions
+@@ -994,7 +1040,12 @@ export class PGlite
+     message: Uint8Array,
+     { syncToFs = true }: ExecProtocolOptions = {},
+   ) {
+-    const data = this.execProtocolRawSync(message)
++    const data = this.#suspendableMainLoop
++      ? await this.#execProtocolRawSuspendable(
++          message,
++          this.#suspendableMainLoop,
++        )
++      : this.execProtocolRawSync(message)
+     if (syncToFs) {
+       await this.syncToFs()
+     }

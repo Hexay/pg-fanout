@@ -56,6 +56,20 @@ test("every kind of change reaches running, lagging and new readers exactly", as
   assert.deepEqual((await steady.pg.query("select f() as n")).rows, [{ n: 500 }]);
 });
 
+test("a reader can spill a sort to disk before and after a refresh", async () => {
+  const log = seededLog();
+  const { write } = await localWriter(log);
+  await write("create table t as select g as id, md5(g::text) as v from generate_series(1, 30000) g");
+  const reader = await localReader(log);
+  await reader.pg.exec("set work_mem = '64kB'");
+  for (let i = 0; i < 3; i++) {
+    const { rows } = await reader.pg.query("select count(*)::int as n from (select v from t order by v offset 1) s");
+    assert.deepEqual(rows, [{ n: 29999 }]);
+    await write(`update t set v = md5(v) where id = ${i}`);
+    reader.follow();
+  }
+});
+
 test("a reader cannot write, even if asked nicely", async () => {
   const log = seededLog();
   await (await localWriter(log)).write("create table t (id int primary key, v text); create sequence s");

@@ -7,7 +7,9 @@ import { Overlay } from "./overlay.ts";
 /** Where committed pages come from. Reads must be synchronous: Postgres cannot await. */
 export interface PageBase {
   nodes(): Iterable<[string, FileNode]>;
+  /** May throw EAGAIN for a page `fetchMissing` can get. */
   readPage(ino: number, idx: number): Uint8Array | undefined;
+  fetchMissing?: () => Promise<number>;
 }
 
 type EmscriptenOptions = Parameters<BaseFilesystem["init"]>[1];
@@ -60,7 +62,8 @@ export class PageFS extends BaseFilesystem {
     const { emscriptenOpts } = await super.init(pg, options);
     const patch = (mod: PostgresModule) => this.routeWritesWithViews(mod);
     const memory = this.memory && { wasmMemory: this.memory };
-    return { emscriptenOpts: { ...emscriptenOpts, ...memory, preRun: [...(emscriptenOpts.preRun ?? []), patch] } };
+    const fetcher = this.base.fetchMissing && { fanoutFetch: this.base.fetchMissing };
+    return { emscriptenOpts: { ...emscriptenOpts, ...memory, ...fetcher, preRun: [...(emscriptenOpts.preRun ?? []), patch] } };
   }
 
   /** Everything that changed since the last call. The base must apply it before Postgres runs again. */

@@ -1,10 +1,13 @@
 import { decodeDelta, type Delta, encodeDelta, type Horizon, splitDelta } from "./delta.ts";
 import { keyRange, Overlay, pageKey, splitKey } from "./overlay.ts";
-import { asBytes, type Sql, toNode } from "./sql.ts";
+import { PageHistory } from "./page-history.ts";
+import { isTablePath } from "./paths.ts";
+import { asBytes, type Row, type Sql, toNode } from "./sql.ts";
 
 /** Recent commits are whole rows in `log`; older ones are folded into `page` and `node`, one row per page. */
 const SCHEMA = [
   "CREATE TABLE IF NOT EXISTS log (seq INTEGER PRIMARY KEY, payload BLOB)",
+  "CREATE TABLE IF NOT EXISTS staged (seq INTEGER PRIMARY KEY, payload BLOB)",
   "CREATE TABLE IF NOT EXISTS page (key INTEGER PRIMARY KEY, version INTEGER, data BLOB)",
   "CREATE TABLE IF NOT EXISTS cut (version INTEGER, ino INTEGER, start INTEGER, PRIMARY KEY (version, ino)) WITHOUT ROWID",
   "CREATE TABLE IF NOT EXISTS node (path TEXT PRIMARY KEY, version INTEGER, ino INTEGER, is_dir INTEGER, mode INTEGER, size INTEGER) WITHOUT ROWID",
@@ -22,7 +25,10 @@ const versionOf = (seq: number) => Math.floor(seq / ROWS_PER_VERSION);
 /** Where a pull has got to: walking folded pages changed after a version, or replaying log rows. */
 export type PullCursor = { walk: "pages"; after: number; folded: number; key: number } | { walk: "log"; complete: number; seq: number };
 
-export type PullPart = { delta: Delta; next: PullCursor; version?: undefined } | { delta: Delta; next?: undefined; version: number };
+export type PullPart = { delta: Delta; /** Changed table pages may be missing. */ lossy?: boolean } & (
+  | { next: PullCursor; version?: undefined }
+  | { next?: undefined; version: number }
+);
 
 export interface FoldLimits {
   /** Fold once the log holds more than this. */
@@ -40,10 +46,12 @@ export class FencedError extends Error {
 
 export class VersionLog {
   private sql: Sql;
+  private history: PageHistory;
   private logBytes: number;
 
   constructor(sql: Sql) {
     this.sql = sql;
+    this.history = new PageHistory(sql);
     for (const statement of SCHEMA) sql.exec(statement);
     this.logBytes = Number(sql.exec("SELECT SUM(LENGTH(payload)) AS n FROM log")[0]?.n ?? 0);
   }
@@ -55,32 +63,66 @@ export class VersionLog {
 
   acquireEpoch() {
     const epoch = this.epoch() + 1;
-    this.setMeta("epoch", epoch);
+    this.sql.transaction(() => {
+      this.setMeta("epoch", epoch);
+      this.sql.exec("DELETE FROM staged");
+    });
     return epoch;
   }
 
-  /** Makes `delta` version `base + 1`, or throws if this writer is no longer the writer. */
-  publish(epoch: number, base: number, delta: Delta) {
-    return this.sql.transaction(() => {
-      if (epoch !== this.epoch()) throw new FencedError(epoch, this.epoch());
-      if (base !== this.head()) throw new Error(`publish on version ${base}, but head is ${this.head()}`);
-      splitDelta(delta, PAGES_PER_ROW).forEach((part, i) => {
-        const payload = encodeDelta(part);
-        this.sql.exec("INSERT INTO log VALUES (?, ?)", firstSeq(base + 1) + i, payload);
-        this.logBytes += payload.length;
-      });
-      return base + 1;
+  /** Keeps the first parts of a large commit out of sight until `publish` brings the last one. */
+  stage(epoch: number, base: number, part: Delta) {
+    this.sql.transaction(() => {
+      this.checkWriter(epoch, base);
+      const [last] = this.sql.exec("SELECT MAX(seq) AS seq FROM staged");
+      this.insertRows("staged", last?.seq == null ? firstSeq(base + 1) : Number(last.seq) + 1, part);
     });
+  }
+
+  /** Makes `delta`, after any staged parts, version `base + 1`. Throws if this writer is no longer the writer. */
+  publish(epoch: number, base: number, delta: Delta) {
+    const added = this.sql.transaction(() => {
+      this.checkWriter(epoch, base);
+      const staged = this.sql.exec("SELECT seq, LENGTH(payload) AS bytes FROM staged ORDER BY seq").map(({ seq, bytes }) => ({ seq: Number(seq), bytes: Number(bytes) }));
+      if (staged.length) {
+        this.sql.exec("INSERT INTO log SELECT seq, payload FROM staged");
+        this.sql.exec("DELETE FROM staged");
+      }
+      return [...staged, ...this.insertRows("log", firstSeq(base + 1) + staged.length, delta)];
+    });
+    for (const { seq, bytes } of added) {
+      this.logBytes += bytes;
+      this.history.added(seq);
+    }
+    return base + 1;
+  }
+
+  private insertRows(table: "log" | "staged", first: number, delta: Delta) {
+    return splitDelta(delta, PAGES_PER_ROW).map((part, i) => {
+      const payload = encodeDelta(part);
+      this.sql.exec(`INSERT INTO ${table} VALUES (?, ?)`, first + i, payload);
+      return { seq: first + i, bytes: payload.length };
+    });
+  }
+
+  private checkWriter(epoch: number, base: number) {
+    if (epoch !== this.epoch()) throw new FencedError(epoch, this.epoch());
+    if (base !== this.head()) throw new Error(`publish on version ${base}, but head is ${this.head()}`);
   }
 
   /**
    * Everything that changed after a version, in parts to apply in order. Only the last part has a `version`: the
    * newest one at that moment. Commits and folds may happen between parts, because whatever an earlier part
-   * missed is sent again by a later one.
+   * missed is sent again by a later one. With `catalogsOnly`, folded pages of tables are left out.
    */
-  pull(after: number, cursor: PullCursor = this.resume(after)): PullPart {
+  pull(after: number, cursor: PullCursor = this.resume(after), catalogsOnly = false): PullPart {
     if (cursor.walk === "log" && cursor.complete < this.folded()) cursor = this.resume(cursor.complete);
-    return cursor.walk === "pages" ? this.pullPages(cursor) : this.pullLog(cursor);
+    return cursor.walk === "pages" ? this.pullPages(cursor, catalogsOnly) : this.pullLog(cursor);
+  }
+
+  /** `count` pages of one file as of `version`, or `undefined` if that version was folded into a newer one. */
+  readPages(version: number, ino: number, from: number, count: number) {
+    return version < this.folded() ? undefined : this.history.read(firstSeq(version + 1), ino, from, count);
   }
 
   isFoldDue({ above }: FoldLimits) {
@@ -111,6 +153,7 @@ export class VersionLog {
       this.setMeta("folded", upTo);
       if (horizon) this.setMeta("horizon", JSON.stringify(horizon));
     });
+    this.history.forget();
     this.logBytes = Number(this.sql.exec("SELECT SUM(LENGTH(payload)) AS n FROM log")[0]?.n ?? 0);
   }
 
@@ -125,9 +168,9 @@ export class VersionLog {
     return { walk: "pages", after, folded, key: BEFORE_FIRST_KEY };
   }
 
-  private pullPages(cursor: PullCursor & { walk: "pages" }): PullPart {
+  private pullPages(cursor: PullCursor & { walk: "pages" }, catalogsOnly: boolean): PullPart {
     const { after, folded, key } = cursor;
-    const rows = this.sql.exec("SELECT key, data FROM page WHERE key > ? AND version > ? ORDER BY key LIMIT ?", key, after, PULL_PAGES);
+    const rows = catalogsOnly ? this.catalogPages(key, after) : this.changedPages(key, Number.MAX_SAFE_INTEGER, after, PULL_PAGES);
     const merged = new Overlay();
     if (key === BEFORE_FIRST_KEY) {
       // Any page still wanted past a cut was written after it, so it is newer than `after` too and follows below.
@@ -138,7 +181,22 @@ export class VersionLog {
     const delta = merged.toDelta();
     for (const row of rows) delta.pages.push({ ...splitKey(Number(row.key)), data: asBytes(row.data) });
     const last = rows.at(-1);
-    return { delta, next: last && rows.length === PULL_PAGES ? { ...cursor, key: Number(last.key) } : this.resume(folded) };
+    return { delta, lossy: catalogsOnly, next: last && rows.length === PULL_PAGES ? { ...cursor, key: Number(last.key) } : this.resume(folded) };
+  }
+
+  private changedPages(key: number, before: number, after: number, limit: number) {
+    return this.sql.exec("SELECT key, data FROM page WHERE key > ? AND key < ? AND version > ? ORDER BY key LIMIT ?", key, before, after, limit);
+  }
+
+  private catalogPages(key: number, after: number) {
+    const files = this.sql.exec("SELECT path, ino FROM node WHERE is_dir = 0 ORDER BY ino");
+    const rows: Row[] = [];
+    for (const { path, ino } of files) {
+      const [first, end] = keyRange(Number(ino), 0);
+      if (rows.length === PULL_PAGES) break;
+      if (end > key && !isTablePath(String(path))) rows.push(...this.changedPages(Math.max(key, first - 1), end, after, PULL_PAGES - rows.length));
+    }
+    return rows;
   }
 
   private pullLog({ complete, seq }: PullCursor & { walk: "log" }): PullPart {

@@ -12,7 +12,8 @@ const MEMORY_FLOOR_PAGES = 512;
 const NOTICE = `This is a modified build of PGlite ${VERSION} (https://github.com/electric-sql/pglite), Apache License 2.0, see LICENSE.
 It contains PostgreSQL, under the PostgreSQL License, see POSTGRES-LICENSE.
 
-Changes: the Postgres engine is built with patches/postgres-pglite.patch from https://github.com/Hexay/pg-fanout, its
+Changes: the sources are patched with patches/postgres-pglite.patch and patches/pglite.patch from
+https://github.com/Hexay/pg-fanout, C error handling stays inside WebAssembly instead of passing through JavaScript, the
 minimum memory is lowered to 32 MB, the JavaScript is rebundled around it, and extensions and CommonJS are left out.
 It is not published, endorsed or supported by the PGlite authors.
 `;
@@ -79,7 +80,7 @@ try {
   const entry = (name) => ({ types: `./dist/${name}.d.ts`, default: `./dist/${name}.js` });
   const manifest = {
     name: "@electric-sql/pglite",
-    version: `${VERSION}-fanout.1`,
+    version: `${VERSION}+fanout.1`,
     private: true,
     description: "Modified PGlite for pg-fanout, see NOTICE",
     license: "Apache-2.0",

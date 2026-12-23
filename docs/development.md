@@ -9,6 +9,18 @@ drops pages on purpose, and passes only if the checks notice.
 Local `workerd` runs everything on one thread and does not enforce the 128 MB memory limit. Only a deployment shows
 either.
 
+## Trying it by hand
+
+`npm run dev` serves the test API in `test/worker.ts`, which runs raw SQL. `w1` is the writer; `r1` and `d1` are readers
+with a full copy and on demand:
+
+```sh
+curl -H "authorization: Bearer dev" http://localhost:8799/mydb/w1 -d "create table t (v text)"
+curl -H "authorization: Bearer dev" http://localhost:8799/mydb/r1 -d "select * from t"
+```
+
+It includes crash hooks, so do not leave it deployed. It refuses everything unless an `API_TOKEN` secret is set.
+
 ## Testing a deployment
 
 ```sh
@@ -21,15 +33,22 @@ against a local server.
 ## Rebuilding Postgres
 
 Only needed to change Postgres itself: `npm install` uses the prebuilt `vendor/pglite-fanout.tgz`, a modified
-PGlite 0.5.10. `patches/postgres-pglite.patch` holds the changes to Postgres, mostly in `fanout.c`.
+PGlite 0.5.10. The changes are in
+`patches/postgres-pglite.patch`, mostly `fanout.c`, and `patches/pglite.patch`, which lets a query pause.
 
 Use these exact versions, because PGlite's JavaScript hard-codes addresses from its own WebAssembly:
 
-- [postgres-pglite](https://github.com/electric-sql/postgres-pglite) at commit `ff7e84124edf`, with the patch applied
-- [pglite](https://github.com/electric-sql/pglite) at tag `@electric-sql/pglite@0.5.10`
+- [postgres-pglite](https://github.com/electric-sql/postgres-pglite) at commit `ff7e84124edf`, with `postgres-pglite.patch` applied
+- [pglite](https://github.com/electric-sql/pglite) at tag `@electric-sql/pglite@0.5.10`, with `pglite.patch` applied
 
 ```sh
 tools/build-engine.sh ../postgres-pglite     # needs Docker; BUILD_HOST=host builds over ssh
 node tools/pack-engine.mjs ../pglite         # needs Python 3; writes vendor/pglite-fanout.tgz
 npm install file:vendor/pglite-fanout.tgz    # also updates the checksum in package-lock.json
+npm run engine                               # regenerates engine/
 ```
+
+## Releasing
+
+`npm pack` builds the package. Attach the file to a GitHub release, and update the version in the README and in
+`examples/team-notes/package.json`.

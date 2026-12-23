@@ -3,6 +3,11 @@ export const MB = 1024 * 1024;
 /** Bounds reader recovery: a reader replays at most this much WAL when it boots. */
 export const CHECKPOINT_AFTER_WAL_BYTES = 1 * MB;
 
+/** One RPC can carry 32 MiB, so larger commits are sent in parts. */
+export const PAGES_PER_CALL = 2048;
+/** A writer holds a whole commit in memory, next to Postgres. */
+export const LARGEST_COMMIT_PAGES = 8000;
+
 /** How much recent history the store keeps as whole commits. Folding less often merges more rewrites of a page. */
 export const FOLD_LIMITS = { above: 12 * MB, keep: 4 * MB };
 

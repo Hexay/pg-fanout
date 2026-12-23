@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { gzipSync } from "node:zlib";
@@ -45,6 +45,8 @@ function directoryAsDelta(root: string): Delta {
 const work = mkdtempSync(join(tmpdir(), "pg-template-"));
 try {
   execFileSync("tar", ["-x", "-C", work], { input: await dumpEmptyCluster() });
+  // Postgres creates this for its first big sort, and a reader would lose it again at the next snapshot.
+  mkdirSync(join(work, "base/pgsql_tmp"), { mode: 0o700 });
   const delta = directoryAsDelta(work);
   if (!delta.nodes.some(({ path }) => path === "/PG_VERSION")) throw new Error("dump has no /PG_VERSION at its root");
   const packed = gzipSync(encodeDelta(delta), { level: 9 });

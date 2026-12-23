@@ -3,6 +3,8 @@ import { Bank } from "./bank.ts";
 import { Server } from "./server.ts";
 
 const SECONDS = Number(process.env.SECONDS ?? 35);
+/** `d1` fetches table pages on demand. */
+const READERS = ["r1", "r2", "d1"];
 const PORTS = { objects: 8811, process: 8812 };
 const CRASH_POINTS = ["before-publish", "during-publish", "after-publish", "after-apply"];
 
@@ -32,7 +34,7 @@ async function run({ name, server, writers = ["w1"], chaos, expectViolations = f
   const [kills] = await Promise.all([
     chaos?.(name, until) ?? 0,
     during(() => (Math.random() < 0.05 ? bank.maintain(pick(writers)) : bank.transfer(pick(writers)))),
-    ...["r1", "r2"].map((reader) => during(async () => {
+    ...READERS.map((reader) => during(async () => {
       await bank.check(reader, Math.random() < 0.5);
       await sleep(20);
     })),
@@ -61,7 +63,7 @@ const wholeProcess = new Server(PORTS.process);
 const crashObjects = async (db: string, until: number) => {
   let kills = 0;
   for (; Date.now() < until; await sleep(200 + Math.random() * 900)) {
-    if (Math.random() < 0.25) await objects.post(`${db}/${pick(["r1", "r2"])}/crash`);
+    if (Math.random() < 0.25) await objects.post(`${db}/${pick(READERS)}/crash`);
     else if (Math.random() < 0.4) await objects.post(`${db}/w1/crash`);
     else await objects.post(`${db}/w1/crash?at=${pick(CRASH_POINTS)}`);
     kills++;

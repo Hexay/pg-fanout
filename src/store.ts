@@ -1,5 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import template from "../engine/template.bin";
+import type { PgBindings } from "./bindings";
 import { decodeDelta, type Delta } from "./delta";
 import { FOLD_LIMITS } from "./settings";
 import { DurableSql } from "./sql";
@@ -14,12 +15,12 @@ async function readTemplate(): Promise<Delta> {
 }
 
 /** The database's durable truth. A commit exists once `publish` returns. */
-export class PageStore extends DurableObject<Env> {
+export class PageStore extends DurableObject<PgBindings> {
   private log: VersionLog;
   private sql: DurableSql;
   private folding = false;
 
-  constructor(ctx: DurableObjectState, env: Env) {
+  constructor(ctx: DurableObjectState, env: PgBindings) {
     super(ctx, env);
     this.sql = new DurableSql(ctx.storage);
     this.log = new VersionLog(this.sql);
@@ -34,14 +35,23 @@ export class PageStore extends DurableObject<Env> {
     return this.log.acquireEpoch();
   }
 
+  /** Sends part of a large commit ahead of `publish`, which completes it. */
+  stage(epoch: number, base: number, part: Delta) {
+    this.log.stage(epoch, base, part);
+  }
+
   publish(epoch: number, base: number, delta: Delta) {
     const version = this.log.publish(epoch, base, delta);
     this.foldSoon();
     return version;
   }
 
-  pull(after: number, cursor?: PullCursor) {
-    return this.log.pull(after, cursor);
+  pull(after: number, cursor?: PullCursor, catalogsOnly?: boolean) {
+    return this.log.pull(after, cursor, catalogsOnly);
+  }
+
+  readPages(version: number, ino: number, from: number, count: number) {
+    return this.log.readPages(version, ino, from, count);
   }
 
   stats() {

@@ -1,3 +1,25 @@
+diff --git a/build-pglite.sh b/build-pglite.sh
+index dd67a2c..be2cec3 100755
+--- a/build-pglite.sh
++++ b/build-pglite.sh
+@@ -10,7 +10,7 @@ emcc --clear-cache
+ INSTALL_FOLDER=${INSTALL_FOLDER:-"/pglite"}
+ 
+ # build with optimizations by default aka release
+-PGLITE_CFLAGS="-m32 -fpic -sSUPPORT_LONGJMP=emscripten -Wno-declaration-after-statement -Wno-macro-redefined -Wno-unused-function -Wno-missing-prototypes -Wno-incompatible-pointer-types"
++PGLITE_CFLAGS="-m32 -fpic -sSUPPORT_LONGJMP=wasm -Wno-declaration-after-statement -Wno-macro-redefined -Wno-unused-function -Wno-missing-prototypes -Wno-incompatible-pointer-types"
+ if [ "$DEBUG" = true ]
+ then
+     echo "pglite: building debug version."
+@@ -72,7 +72,7 @@ PGLITE_LDFLAGS_SL="-shared -sSIDE_MODULE=1 -Wno-unused-function -sFAKE_DYLIBS=1
+ EXPORTED_RUNTIME_METHODS="addFunction,removeFunction,MEMFS,FS,PROXYFS,callMain,ENV,UTF8ToString,stringToNewUTF8,stringToUTF8OnStack,stackSave,stackRestore,HEAPU8"
+ PGLITE_LDFLAGS_EX="\
+ -sINITIAL_MEMORY=64MB \
+--sSUPPORT_LONGJMP=emscripten \
++-sSUPPORT_LONGJMP=wasm \
+ -sENVIRONMENT=node,web,worker \
+ -sFORCE_FILESYSTEM=1 \
+ -sUSE_PTHREADS=0 \
 diff --git a/pglite/static/included.pglite.exports b/pglite/static/included.pglite.exports
 index c30f860..f36e922 100644
 --- a/pglite/static/included.pglite.exports
@@ -47,10 +69,10 @@ index 48f10be..2aa628f 100644
   * Make sure that CLOG has room for a newly-allocated XID.
 diff --git a/src/backend/access/transam/fanout.c b/src/backend/access/transam/fanout.c
 new file mode 100644
-index 0000000..c6afbd7
+index 0000000..382e3b4
 --- /dev/null
 +++ b/src/backend/access/transam/fanout.c
-@@ -0,0 +1,100 @@
+@@ -0,0 +1,128 @@
 +/*-------------------------------------------------------------------------
 + *
 + * fanout.c
@@ -73,6 +95,8 @@ index 0000000..c6afbd7
 +#include "access/xact.h"
 +#include "access/xlog.h"
 +#include "miscadmin.h"
++#include "port/pg_iovec.h"
++#include "storage/fanout.h"
 +#include "storage/bufmgr.h"
 +#include "storage/lwlock.h"
 +#include "utils/inval.h"
@@ -151,6 +175,32 @@ index 0000000..c6afbd7
 +	InvalidateSystemCaches();
 +	return 1;
 +}
++
++/*
++ * Provided by the host, which suspends this stack while it gets the pages the
++ * last read was missing.  Returns 0 once they are there.
++ */
++extern int	fanout_fetch(void) __attribute__((import_module("fanout"), import_name("fetch")));
++
++/*
++ * pg_preadv() for relation files, whose pages may not be here yet: the file
++ * system reports that as EAGAIN.
++ */
++ssize_t
++fanout_preadv(int fd, const struct iovec *iov, int iovcnt, pgoff_t offset)
++{
++	ssize_t		result;
++
++	while ((result = pg_preadv(fd, iov, iovcnt, offset)) < 0 && errno == EAGAIN)
++	{
++		if (fanout_fetch() != 0)
++		{
++			errno = EIO;
++			return -1;
++		}
++	}
++	return result;
++}
 diff --git a/src/backend/access/transam/multixact.c b/src/backend/access/transam/multixact.c
 index 494fb19..a1108b9 100644
 --- a/src/backend/access/transam/multixact.c
@@ -225,6 +275,52 @@ index 0993d8a..4d582cf 100644
  /*
   * Returns current recovery state from shared memory.
   *
+diff --git a/src/backend/storage/aio/aio_io.c b/src/backend/storage/aio/aio_io.c
+index 7d11d40..271183a 100644
+--- a/src/backend/storage/aio/aio_io.c
++++ b/src/backend/storage/aio/aio_io.c
+@@ -21,6 +21,7 @@
+ #include "miscadmin.h"
+ #include "storage/aio.h"
+ #include "storage/aio_internal.h"
++#include "storage/fanout.h"
+ #include "storage/fd.h"
+ #include "utils/wait_event.h"
+ 
+@@ -125,9 +126,9 @@ pgaio_io_perform_synchronously(PgAioHandle *ioh)
+ 	{
+ 		case PGAIO_OP_READV:
+ 			pgstat_report_wait_start(WAIT_EVENT_DATA_FILE_READ);
+-			result = pg_preadv(ioh->op_data.read.fd, iov,
+-							   ioh->op_data.read.iov_length,
+-							   ioh->op_data.read.offset);
++			result = fanout_preadv(ioh->op_data.read.fd, iov,
++								   ioh->op_data.read.iov_length,
++								   ioh->op_data.read.offset);
+ 			pgstat_report_wait_end();
+ 			break;
+ 		case PGAIO_OP_WRITEV:
+diff --git a/src/backend/storage/file/fd.c b/src/backend/storage/file/fd.c
+index 36eb6c4..46d184a 100644
+--- a/src/backend/storage/file/fd.c
++++ b/src/backend/storage/file/fd.c
+@@ -95,6 +95,7 @@
+ #include "pgstat.h"
+ #include "postmaster/startup.h"
+ #include "storage/aio.h"
++#include "storage/fanout.h"
+ #include "storage/fd.h"
+ #include "storage/ipc.h"
+ #include "utils/guc.h"
+@@ -2188,7 +2189,7 @@ FileReadV(File file, const struct iovec *iov, int iovcnt, off_t offset,
+ 
+ retry:
+ 	pgstat_report_wait_start(wait_event_info);
+-	returnCode = pg_preadv(vfdP->fd, iov, iovcnt, offset);
++	returnCode = fanout_preadv(vfdP->fd, iov, iovcnt, offset);
+ 	pgstat_report_wait_end();
+ 
+ 	if (returnCode < 0)
 diff --git a/src/include/access/clog.h b/src/include/access/clog.h
 index 7eb3ffe..b60ebf1 100644
 --- a/src/include/access/clog.h
@@ -273,3 +369,24 @@ index f20f5ed..8007c25 100644
  extern RecoveryState GetRecoveryState(void);
  extern bool XLogInsertAllowed(void);
  extern XLogRecPtr GetXLogInsertRecPtr(void);
+diff --git a/src/include/storage/fanout.h b/src/include/storage/fanout.h
+new file mode 100644
+index 0000000..0891258
+--- /dev/null
++++ b/src/include/storage/fanout.h
+@@ -0,0 +1,15 @@
++/*-------------------------------------------------------------------------
++ *
++ * fanout.h
++ *	  Reads of relation files whose pages may have to be fetched first.
++ *
++ *-------------------------------------------------------------------------
++ */
++#ifndef FANOUT_H
++#define FANOUT_H
++
++struct iovec;
++
++extern ssize_t fanout_preadv(int fd, const struct iovec *iov, int iovcnt, pgoff_t offset);
++
++#endif							/* FANOUT_H */

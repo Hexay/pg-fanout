@@ -20,6 +20,8 @@ for dir in src/include src/timezone src/backend src/backend/snowball src/pl/plpg
 done
 
 build -C src/backend pglite-exported-functions
+# Exported for C++ extensions, which are not built here. They need JavaScript exceptions, which cannot be paused through.
+sed -i -E '/^_*(cxa_(throw|rethrow|begin_catch|end_catch)|resumeException)$/d' /install/pglite/exported_functions.txt
 
 # Reuse upstream's link flags: its step 6 up to the make calls.
 sed -n '/^# Step 6:/,/^# Building pglite itself/p' build-pglite.sh > /tmp/link-flags.sh

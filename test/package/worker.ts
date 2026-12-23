@@ -1,0 +1,124 @@
+import { eq, relations, sql } from "drizzle-orm";
+import { integer, jsonb, numeric, pgTable, serial, text, timestamp } from "drizzle-orm/pg-core";
+import { connect, type PgBindings, PgError } from "pg-fanout";
+import { drizzle } from "pg-fanout/drizzle";
+
+export { PgReader, PgStore, PgWriter } from "pg-fanout";
+
+const people = pgTable("people", {
+  id: serial().primaryKey(),
+  name: text().notNull().unique(),
+  tags: jsonb().$type<string[]>(),
+  balance: numeric({ precision: 10, scale: 2 }).default("0"),
+  joined: timestamp({ withTimezone: true }).notNull(),
+});
+const pets = pgTable("pets", { id: serial().primaryKey(), owner: integer().references(() => people.id), name: text().notNull() });
+const peopleRelations = relations(people, ({ many }) => ({ pets: many(pets) }));
+const petsRelations = relations(pets, ({ one }) => ({ owner: one(people, { fields: [pets.owner], references: [people.id] }) }));
+const schema = { people, pets, peopleRelations, petsRelations };
+
+const SETUP = `
+  create table people (id serial primary key, name text not null unique, tags jsonb, balance numeric(10, 2) default 0, joined timestamptz not null);
+  create table pets (id serial primary key, owner int references people (id) deferrable initially deferred, name text not null)`;
+const JOINED = new Date("2026-01-02T03:04:05.678Z");
+
+type Check = [name: string, actual: unknown, expected: unknown];
+const codeOf = (promise: Promise<unknown>) =>
+  promise.then(() => "no error", (error) => {
+    const cause = error instanceof PgError ? error : error.cause;
+    return cause instanceof PgError ? cause.code : String(error);
+  });
+
+async function plainSql(env: PgBindings): Promise<Check[]> {
+  const db = connect(env, "plain");
+  await db.exec(SETUP);
+  const inserted = await db.query<{ id: number }>("insert into people (name, tags, joined) values ($1, $2, $3) returning id", ["Ada", ["x"], JOINED]);
+  const read = await db.query("select name, tags, joined, balance from people where id = $1", [inserted.rows[0]!.id]);
+  const viaWith = await db.query("with p as (insert into people (name, joined) values ('Bob', now()) returning name) select name from p");
+  const sequence = await db.query("select nextval('people_id_seq')::int as n");
+  const stale = await connect(env, "plain", { maxStaleMs: 60_000, atLeast: db.version }).query("select count(*)::int as n from people");
+  const other = await connect(env, "plain").query("select count(*)::int as n from people");
+  const onDemand = await connect(env, "plain", { storage: "on-demand" }).query("select name from people order by id");
+  const failure = await db.query("insert into people (name, joined) values ('Ada', now())").catch((error) => error);
+
+  const committed = await db.transaction(async (tx) => {
+    await tx.query("insert into people (name, joined) values ('Cyd', now())");
+    return (await tx.query<{ n: number }>("select count(*)::int as n from people")).rows[0]!.n;
+  });
+  const thrown = await db.transaction(async (tx) => {
+    await tx.query("delete from people");
+    throw new Error("changed my mind");
+  }).catch((error) => error.message);
+  const swallowed = codeOf(db.transaction(async (tx) => {
+    await tx.query("delete from people");
+    await tx.query("select 1/0").catch(() => {});
+  }));
+  const deferred = codeOf(db.transaction((tx) => tx.query("insert into pets (owner, name) values (999, 'Ghost')")));
+  const endedBySql = codeOf(db.transaction((tx) => tx.query("commit")));
+  return [
+    ["parameters and types", read.rows, [{ name: "Ada", tags: ["x"], joined: JOINED, balance: "0.00" }]],
+    ["a WITH that writes", viaWith.rows, [{ name: "Bob" }]],
+    ["a SELECT that writes", sequence.rows, [{ n: 3 }]],
+    ["reads its own writes when staleness is allowed", stale.rows, [{ n: 2 }]],
+    ["another client sees the write at once", other.rows, [{ n: 2 }]],
+    ["on demand", onDemand.rows, [{ name: "Ada" }, { name: "Bob" }]],
+    ["error details", [failure instanceof PgError, failure.code, failure.constraint], [true, "23505", "people_name_key"]],
+    ["transaction sees itself", committed, 3],
+    ["throwing rolls back", thrown, "changed my mind"],
+    ["a swallowed error still fails the commit", await swallowed, "25P02"],
+    ["a deferred constraint fails the commit", await deferred, "23503"],
+    ["ending the transaction with SQL", await endedBySql, "2D000"],
+    ["nothing was lost", (await db.query("select string_agg(name, ',' order by id) as names from people")).rows, [{ names: "Ada,Bob,Cyd" }]],
+  ];
+}
+
+async function contention(env: PgBindings): Promise<Check[]> {
+  const db = connect(env, "contention");
+  await db.exec("create table counter (n int); insert into counter values (0)");
+  await Promise.all(Array.from({ length: 10 }, () => db.transaction(async (tx) => {
+    const { rows } = await tx.query<{ n: number }>("select n from counter");
+    await tx.query("update counter set n = $1", [rows[0]!.n + 1]);
+  })));
+  // What a caller leaves behind when it dies in the middle: a transaction nobody ends.
+  const writer = env.PG_WRITER.getByName("contention/w") as any;
+  const abandoned = await writer.begin();
+  await abandoned.run({ sql: "update counter set n = -1" });
+  const started = Date.now();
+  await db.query("update counter set n = n + 1");
+  return [
+    ["parallel transactions", (await db.query("select n from counter")).rows, [{ n: 11 }]],
+    ["an abandoned transaction gives way", Date.now() - started < 8000, true],
+  ];
+}
+
+async function orm(env: PgBindings): Promise<Check[]> {
+  const client = connect(env, "orm");
+  await client.exec(SETUP);
+  const db = drizzle(client, { schema });
+  const [ada] = await db.insert(people).values({ name: "Ada", tags: ["a", "b"], balance: "12.50", joined: JOINED }).returning();
+  await db.insert(pets).values([{ owner: ada!.id, name: "Rex" }, { owner: ada!.id, name: "Tom" }]);
+  const nested = await db.transaction(async (tx) => {
+    await tx.update(people).set({ balance: "20.00" }).where(eq(people.id, ada!.id));
+    await tx.transaction(async (inner) => {
+      await inner.delete(pets);
+      inner.rollback();
+    }).catch(() => {});
+    return tx.select({ n: sql<number>`count(*)::int` }).from(pets);
+  }, { isolationLevel: "serializable" });
+  return [
+    ["insert returning", ada, { id: 1, name: "Ada", tags: ["a", "b"], balance: "12.50", joined: JOINED }],
+    ["savepoint", nested, [{ n: 2 }]],
+    ["select", await db.select({ name: people.name, balance: people.balance, joined: people.joined }).from(people), [{ name: "Ada", balance: "20.00", joined: JOINED }]],
+    ["relational query", await db.query.people.findFirst({ columns: { name: true }, with: { pets: { columns: { name: true }, orderBy: pets.id } } }), { name: "Ada", pets: [{ name: "Rex" }, { name: "Tom" }] }],
+    ["join", await db.select({ pet: pets.name }).from(pets).innerJoin(people, eq(pets.owner, people.id)).where(eq(pets.name, "Tom")), [{ pet: "Tom" }]],
+    ["execute", await db.execute(sql`select ${1}::int + 1 as two`), [{ two: 2 }]],
+    ["error code", await codeOf(db.insert(people).values({ name: "Ada", joined: JOINED })), "23505"],
+  ];
+}
+
+export default {
+  async fetch(_request, env) {
+    const checks = (await Promise.all([plainSql(env), contention(env), orm(env)])).flat();
+    return Response.json(checks.map(([name, actual, expected]) => ({ name, actual: JSON.stringify(actual), expected: JSON.stringify(expected) })));
+  },
+} satisfies ExportedHandler<Env>;

@@ -1,0 +1,6 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": { "rootDir": "src", "types": ["./engine/runtime.d.ts"] },
+  "include": [],
+  "files": ["src/client.ts", "src/drizzle.ts"]
+}
