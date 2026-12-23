@@ -1,0 +1,19 @@
+{
+  "name": "pg-fanout",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-10-01",
+  // Emscripten needs a URL here; Workers leave import.meta.url undefined.
+  "define": { "import.meta.url": "\"file:///pglite/index.js\"" },
+  "rules": [
+    { "type": "CompiledWasm", "globs": ["**/*.wasm"], "fallthrough": true },
+    { "type": "Data", "globs": ["**/*.data", "**/*.bin"], "fallthrough": true }
+  ],
+  "durable_objects": {
+    "bindings": [
+      { "name": "STORE", "class_name": "PageStore" },
+      { "name": "WRITER", "class_name": "Writer" },
+      { "name": "READER", "class_name": "Reader" }
+    ]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["PageStore", "Writer", "Reader"] }]
+}

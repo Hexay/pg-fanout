@@ -1,0 +1,20 @@
+export const MB = 1024 * 1024;
+
+/** Bounds reader recovery: a reader replays at most this much WAL when it boots. */
+export const CHECKPOINT_AFTER_WAL_BYTES = 1 * MB;
+
+export const POSTGRES_SETTINGS = [
+  "shared_buffers = 16MB",
+  "work_mem = 2MB",
+  "maintenance_work_mem = 8MB",
+  "temp_buffers = 2MB",
+  "wal_buffers = 1MB",
+  "min_wal_size = 2MB",
+  "max_wal_size = 8MB",
+  // A commit is published atomically, so a page can never be torn.
+  "full_page_writes = off",
+  "synchronous_commit = on",
+  "log_min_error_statement = panic",
+  // Recovery arms this timer, and the pending timer keeps a replaced Postgres in memory for 10 s.
+  "log_startup_progress_interval = 0",
+];
