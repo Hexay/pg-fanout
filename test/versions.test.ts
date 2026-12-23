@@ -56,5 +56,6 @@ test("a small commit publishes a handful of pages", async () => {
   await write("create table t (id int primary key, v text)");
   await write("insert into t values (1, 'x')");
   const { pages } = await write("insert into t values (2, 'y')");
-  assert.ok(pages <= 3, `published ${pages} pages`);
+  // WAL, the table, its index and the transaction status, with room for a WAL page boundary.
+  assert.ok(pages <= 5, `published ${pages} pages`);
 });

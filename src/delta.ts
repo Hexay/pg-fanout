@@ -26,13 +26,14 @@ export interface Cut {
   from: number;
 }
 
+/** Next xid epoch, xid, multixact and multixact offset: what a reader must know beyond the pages. */
+export type Horizon = [epoch: number, xid: number, multi: number, offset: number];
+
 export interface Delta {
   nodes: NodeChange[];
   cuts: Cut[];
   pages: PageChange[];
 }
-
-export const isEmpty = (delta: Delta) => delta.nodes.length + delta.cuts.length + delta.pages.length === 0;
 
 const HEADER_LENGTH_BYTES = 4;
 

@@ -1,5 +1,6 @@
 import { PGlite } from "@electric-sql/pglite";
-import { BaseFilesystem, ERRNO_CODES, type FsStats } from "@electric-sql/pglite/basefs";
+import { BaseFilesystem, type FsStats } from "@electric-sql/pglite/basefs";
+import { FsError, normalize, parentOf } from "./paths.ts";
 import { type Cut, type Delta, type FileNode, PAGE_BYTES } from "./delta.ts";
 
 /** Where committed pages come from. Reads must be synchronous: Postgres cannot await. */
@@ -19,16 +20,6 @@ const STAT_BLOCK_BYTES = 512;
 const MAX_PAGES_PER_FILE = 2 ** 20;
 const EPOCH_START = 0;
 
-class FsError extends Error {
-  code: number;
-  constructor(name: keyof typeof ERRNO_CODES, path: string) {
-    super(`${name}: ${path}`);
-    this.code = ERRNO_CODES[name];
-  }
-}
-
-const normalize = (path: string) => `/${path.split("/").filter(Boolean).join("/")}`;
-const parentOf = (path: string) => path.slice(0, path.lastIndexOf("/")) || "/";
 const byteView = (view: ArrayBufferView) => new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
 const pageKey = (ino: number, idx: number) => ino * MAX_PAGES_PER_FILE + idx;
 
@@ -53,8 +44,18 @@ export class PageFS extends BaseFilesystem {
     super();
     this.base = base;
     this.memory = memory;
-    for (const [path, node] of base.nodes()) this.attach(path, { ...node });
+    this.reset();
+  }
+
+  /** Forgets every change and shows the base as it is now. Open files must not be used afterwards. */
+  reset() {
+    for (const state of [this.files, this.children, this.dirtyPages, this.dirtyPaths, this.cuts]) state.clear();
+    for (const [path, node] of this.base.nodes()) this.attach(path, { ...node });
     if (!this.files.has("/")) this.addNode("/", { isDir: true, mode: S_IFDIR | 0o700 });
+  }
+
+  hasChanges() {
+    return this.dirtyPages.size + this.dirtyPaths.size + this.cuts.size > 0;
   }
 
   override async init(pg: PGlite, options: EmscriptenOptions) {

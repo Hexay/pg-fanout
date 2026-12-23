@@ -1,0 +1,275 @@
+diff --git a/pglite/static/included.pglite.exports b/pglite/static/included.pglite.exports
+index c30f860..f36e922 100644
+--- a/pglite/static/included.pglite.exports
++++ b/pglite/static/included.pglite.exports
+@@ -681,4 +681,10 @@ WinGetPartitionLocalMemory
+ WinGetPartitionRowCount
+ wmemchr
+ wmemcmp
+-write
+\ No newline at end of file
++write
++fanout_flush
++fanout_follow
++str_tolower
++defGetString
++GetDatabaseEncodingName
++pg_server_to_any
+diff --git a/src/backend/access/transam/Makefile b/src/backend/access/transam/Makefile
+index 661c55a..69588eb 100644
+--- a/src/backend/access/transam/Makefile
++++ b/src/backend/access/transam/Makefile
+@@ -15,6 +15,7 @@ include $(top_builddir)/src/Makefile.global
+ OBJS = \
+ 	clog.o \
+ 	commit_ts.o \
++	fanout.o \
+ 	generic_xlog.o \
+ 	multixact.o \
+ 	parallel.o \
+diff --git a/src/backend/access/transam/clog.c b/src/backend/access/transam/clog.c
+index 48f10be..2aa628f 100644
+--- a/src/backend/access/transam/clog.c
++++ b/src/backend/access/transam/clog.c
+@@ -946,6 +946,13 @@ CheckPointCLOG(void)
+ 	TRACE_POSTGRESQL_CLOG_CHECKPOINT_DONE(true);
+ }
+ 
++/* See fanout.c */
++void
++ForgetCLOG(void)
++{
++	SimpleLruForget(XactCtl);
++}
++
+ 
+ /*
+  * Make sure that CLOG has room for a newly-allocated XID.
+diff --git a/src/backend/access/transam/fanout.c b/src/backend/access/transam/fanout.c
+new file mode 100644
+index 0000000..c6afbd7
+--- /dev/null
++++ b/src/backend/access/transam/fanout.c
+@@ -0,0 +1,100 @@
++/*-------------------------------------------------------------------------
++ *
++ * fanout.c
++ *	  Publish and follow page snapshots across Postgres instances.
++ *
++ * One writer publishes the data directory after each commit; followers run
++ * on copies of it.  fanout_flush() makes the directory complete, so that a
++ * follower needs no WAL replay.  fanout_follow() makes a running, idle
++ * follower forget everything it remembered from the previous copy.
++ *
++ * Both must be called between transactions, from a single-process server.
++ *
++ *-------------------------------------------------------------------------
++ */
++#include "postgres.h"
++
++#include "access/clog.h"
++#include "access/multixact.h"
++#include "access/transam.h"
++#include "access/xact.h"
++#include "access/xlog.h"
++#include "miscadmin.h"
++#include "storage/bufmgr.h"
++#include "storage/lwlock.h"
++#include "utils/inval.h"
++
++/* xid epoch, xid, multixact, multixact offset: each the next to be assigned */
++#define FANOUT_HORIZON_FIELDS 4
++
++extern uint32 *fanout_flush(void);
++extern int	fanout_follow(uint32 epoch, uint32 xid, uint32 multi, uint32 offset);
++
++static uint32 horizon[FANOUT_HORIZON_FIELDS];
++
++/*
++ * Write out all dirty pages and transaction status.  Returns the horizon a
++ * follower needs, or NULL inside a transaction.
++ */
++uint32 *
++fanout_flush(void)
++{
++	FullTransactionId next;
++	MultiXactId oldestMulti;
++	Oid			oldestMultiDB;
++
++	if (IsTransactionOrTransactionBlock())
++		return NULL;
++
++	/* Pinning buffers needs a resource owner; this transaction gets no xid. */
++	StartTransactionCommand();
++	FlushDatabaseBuffers(MyDatabaseId);
++	FlushDatabaseBuffers(InvalidOid);	/* shared catalogs */
++	CommitTransactionCommand();
++	CheckPointCLOG();
++	CheckPointMultiXact();
++
++	next = ReadNextFullTransactionId();
++	horizon[0] = EpochFromFullTransactionId(next);
++	horizon[1] = XidFromFullTransactionId(next);
++	MultiXactGetCheckptMulti(false, &horizon[2], &horizon[3], &oldestMulti, &oldestMultiDB);
++	return horizon;
++}
++
++/*
++ * Switch to the data directory now on disk, as of the given horizon.  Every
++ * xid below it must be finished.  Returns 0 inside a transaction.
++ *
++ * From the first call on, this server is a hot standby that never replays:
++ * it cannot assign xids, write WAL or prune pages.
++ */
++int
++fanout_follow(uint32 epoch, uint32 xid, uint32 multi, uint32 offset)
++{
++	FullTransactionId next = FullTransactionIdFromEpochAndXid(epoch, xid);
++	FullTransactionId latest = next;
++
++	if (IsTransactionOrTransactionBlock())
++		return 0;
++
++	BecomeFollower();
++
++	/* Discards without writing: a follower's dirty pages hold nothing real. */
++	DropDatabaseBuffers(MyDatabaseId);
++	DropDatabaseBuffers(InvalidOid);
++	ForgetCLOG();
++	ForgetMultiXact();
++
++	FullTransactionIdRetreat(&latest);
++	LWLockAcquire(ProcArrayLock, LW_EXCLUSIVE);
++	TransamVariables->nextXid = next;
++	TransamVariables->latestCompletedXid = latest;
++	/* Otherwise GetSnapshotData would hand back the previous snapshot. */
++	TransamVariables->xactCompletionCount++;
++	LWLockRelease(ProcArrayLock);
++	MultiXactSetNextMXact(multi, offset);
++
++	/* Catalog, relation, plan and relation-map caches, and open files. */
++	InvalidateSystemCaches();
++	return 1;
++}
+diff --git a/src/backend/access/transam/multixact.c b/src/backend/access/transam/multixact.c
+index 494fb19..a1108b9 100644
+--- a/src/backend/access/transam/multixact.c
++++ b/src/backend/access/transam/multixact.c
+@@ -2484,6 +2484,14 @@ CheckPointMultiXact(void)
+ 	TRACE_POSTGRESQL_MULTIXACT_CHECKPOINT_DONE(true);
+ }
+ 
++/* See fanout.c */
++void
++ForgetMultiXact(void)
++{
++	SimpleLruForget(MultiXactOffsetCtl);
++	SimpleLruForget(MultiXactMemberCtl);
++}
++
+ /*
+  * Set the next-to-be-assigned MultiXactId and offset
+  *
+diff --git a/src/backend/access/transam/slru.c b/src/backend/access/transam/slru.c
+index 4b2a285..13172e3 100644
+--- a/src/backend/access/transam/slru.c
++++ b/src/backend/access/transam/slru.c
+@@ -1393,6 +1393,26 @@ SimpleLruWriteAll(SlruCtl ctl, bool allow_redirtied)
+ 		fsync_fname(ctl->Dir, true);
+ }
+ 
++/*
++ * Drop every cached page without writing it, because the files underneath
++ * were replaced.  See fanout.c; only valid in a single-process server.
++ */
++void
++SimpleLruForget(SlruCtl ctl)
++{
++	SlruShared	shared = ctl->shared;
++
++	for (int slotno = 0; slotno < shared->num_slots; slotno++)
++	{
++		LWLock	   *lock = &shared->bank_locks[SlotGetBankNumber(slotno)].lock;
++
++		LWLockAcquire(lock, LW_EXCLUSIVE);
++		shared->page_status[slotno] = SLRU_PAGE_EMPTY;
++		shared->page_dirty[slotno] = false;
++		LWLockRelease(lock);
++	}
++}
++
+ /*
+  * Remove all segments before the one holding the passed page number
+  *
+diff --git a/src/backend/access/transam/xlog.c b/src/backend/access/transam/xlog.c
+index 0993d8a..4d582cf 100644
+--- a/src/backend/access/transam/xlog.c
++++ b/src/backend/access/transam/xlog.c
+@@ -6402,6 +6402,19 @@ RecoveryInProgress(void)
+ 	}
+ }
+ 
++/*
++ * Re-enter hot standby, which normal servers never do.  See fanout.c.
++ */
++void
++BecomeFollower(void)
++{
++	SpinLockAcquire(&XLogCtl->info_lck);
++	XLogCtl->SharedRecoveryState = RECOVERY_STATE_ARCHIVE;
++	SpinLockRelease(&XLogCtl->info_lck);
++	LocalRecoveryInProgress = true;
++	LocalXLogInsertAllowed = -1;
++}
++
+ /*
+  * Returns current recovery state from shared memory.
+  *
+diff --git a/src/include/access/clog.h b/src/include/access/clog.h
+index 7eb3ffe..b60ebf1 100644
+--- a/src/include/access/clog.h
++++ b/src/include/access/clog.h
+@@ -46,6 +46,7 @@ extern void BootStrapCLOG(void);
+ extern void StartupCLOG(void);
+ extern void TrimCLOG(void);
+ extern void CheckPointCLOG(void);
++extern void ForgetCLOG(void);
+ extern void ExtendCLOG(TransactionId newestXact);
+ extern void TruncateCLOG(TransactionId oldestXact, Oid oldestxid_datoid);
+ 
+diff --git a/src/include/access/multixact.h b/src/include/access/multixact.h
+index 4e6b0ee..ea14875 100644
+--- a/src/include/access/multixact.h
++++ b/src/include/access/multixact.h
+@@ -135,6 +135,7 @@ extern void MultiXactGetCheckptMulti(bool is_shutdown,
+ 									 MultiXactId *oldestMulti,
+ 									 Oid *oldestMultiDB);
+ extern void CheckPointMultiXact(void);
++extern void ForgetMultiXact(void);
+ extern MultiXactId GetOldestMultiXactId(void);
+ extern void TruncateMultiXact(MultiXactId newOldestMulti,
+ 							  Oid newOldestMultiDB);
+diff --git a/src/include/access/slru.h b/src/include/access/slru.h
+index d5ca344..b78976e 100644
+--- a/src/include/access/slru.h
++++ b/src/include/access/slru.h
+@@ -193,6 +193,7 @@ extern int	SimpleLruReadPage_ReadOnly(SlruCtl ctl, int64 pageno,
+ 									   TransactionId xid);
+ extern void SimpleLruWritePage(SlruCtl ctl, int slotno);
+ extern void SimpleLruWriteAll(SlruCtl ctl, bool allow_redirtied);
++extern void SimpleLruForget(SlruCtl ctl);
+ #ifdef USE_ASSERT_CHECKING
+ extern void SlruPagePrecedesUnitTests(SlruCtl ctl, int per_page);
+ #else
+diff --git a/src/include/access/xlog.h b/src/include/access/xlog.h
+index f20f5ed..8007c25 100644
+--- a/src/include/access/xlog.h
++++ b/src/include/access/xlog.h
+@@ -224,6 +224,7 @@ extern const char *xlog_identify(uint8 info);
+ extern void issue_xlog_fsync(int fd, XLogSegNo segno, TimeLineID tli);
+ 
+ extern bool RecoveryInProgress(void);
++extern void BecomeFollower(void);
+ extern RecoveryState GetRecoveryState(void);
+ extern bool XLogInsertAllowed(void);
+ extern XLogRecPtr GetXLogInsertRecPtr(void);

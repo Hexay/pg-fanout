@@ -3,6 +3,9 @@ export const MB = 1024 * 1024;
 /** Bounds reader recovery: a reader replays at most this much WAL when it boots. */
 export const CHECKPOINT_AFTER_WAL_BYTES = 1 * MB;
 
+/** Without this, reading would mark pages dirty just to cache row visibility in them. */
+export const READER_SETTINGS = ["wal_log_hints = on"];
+
 export const POSTGRES_SETTINGS = [
   "shared_buffers = 16MB",
   "work_mem = 2MB",

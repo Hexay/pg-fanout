@@ -1,4 +1,4 @@
-import type { Delta, PageChange } from "./delta.ts";
+import type { Delta, Horizon, PageChange } from "./delta.ts";
 import { asBytes, type Row, type SqlExec, toNode } from "./sql-base.ts";
 
 const SCHEMA = [
@@ -6,6 +6,7 @@ const SCHEMA = [
     path TEXT, version INTEGER, ino INTEGER, is_dir INTEGER, mode INTEGER, size INTEGER, PRIMARY KEY (path, version))`,
   "CREATE TABLE IF NOT EXISTS page_version (ino INTEGER, idx INTEGER, version INTEGER, data BLOB, PRIMARY KEY (ino, idx, version))",
   "CREATE INDEX IF NOT EXISTS page_by_version ON page_version (version, ino, idx)",
+  "CREATE TABLE IF NOT EXISTS horizon (version INTEGER PRIMARY KEY, epoch INTEGER, xid INTEGER, multi INTEGER, multi_offset INTEGER)",
   "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value INTEGER)",
 ];
 
@@ -18,6 +19,10 @@ export interface PageCursor {
 
 export interface PullPart {
   delta: Delta;
+  /** The version all parts add up to. */
+  version: number;
+  /** Absent for the empty cluster. */
+  horizon?: Horizon;
   /** Absent on the last part. */
   next?: PageCursor;
 }
@@ -49,21 +54,27 @@ export class VersionLog {
   }
 
   /** Makes `delta` version `base + 1`, or throws if this writer is no longer the writer. */
-  publish(epoch: number, base: number, delta: Delta) {
+  publish(epoch: number, base: number, delta: Delta, horizon?: Horizon) {
     const current = this.meta("epoch");
     if (epoch !== current) throw new FencedError(epoch, current);
     if (base !== this.head()) throw new Error(`publish on version ${base}, but head is ${this.head()}`);
     const version = base + 1;
     this.append(version, delta);
+    if (horizon) this.sql("INSERT INTO horizon VALUES (?, ?, ?, ?, ?)", version, ...horizon);
     this.setMeta("head", version);
     return version;
   }
 
-  /** The net change over (after, upTo], in parts. Applying it twice is harmless. */
-  pull(after: number, upTo: number, cursor?: PageCursor): PullPart {
+  /**
+   * The net change over (after, upTo], in parts. Later parts must repeat the first part's version as `upTo`.
+   * Applying a part twice is harmless.
+   */
+  pull(after: number, upTo = this.head(), cursor?: PageCursor): PullPart {
     const pages = this.changedPages(after, upTo, cursor ?? { ino: -1, idx: -1 });
     const last = pages.at(-1);
     return {
+      version: upTo,
+      horizon: this.horizonOf(upTo),
       delta: { nodes: cursor ? [] : this.changedNodes(after, upTo), cuts: [], pages },
       ...(last && pages.length === PULL_PAGES ? { next: { ino: last.ino, idx: last.idx } } : {}),
     };
@@ -71,6 +82,11 @@ export class VersionLog {
 
   storedPages() {
     return Number(this.sql("SELECT COUNT(*) AS n FROM page_version")[0]?.n);
+  }
+
+  private horizonOf(version: number) {
+    const [row] = this.sql("SELECT epoch, xid, multi, multi_offset FROM horizon WHERE version = ?", version);
+    return row && (Object.values(row).map(Number) as Horizon);
   }
 
   private append(version: number, { nodes, cuts, pages }: Delta) {

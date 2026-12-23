@@ -8,17 +8,18 @@ read-only Postgres instances, each in its own object. Deployed once for a test (
     client -> Writer (PGlite) --publish(epoch, base, changed pages)--> PageStore (every page at every version)
     client -> Reader (PGlite) <--------pull(after, upTo)--------------'
 
-- **Commit.** `PageFS` records each 8 KB page Postgres writes. After a commit the writer publishes those pages
-  (usually one or two of WAL) as version N+1, in one transaction, and only then answers the client.
-- **Read.** A reader pulls the pages that changed up to version N and boots Postgres on them. The disk at a
-  commit is always crash-consistent, so Postgres's own recovery makes the snapshot correct. No WAL replay code here.
+- **Commit.** `PageFS` records each 8 KB page Postgres writes. After a commit the writer flushes everything dirty,
+  publishes the changed pages as version N+1 in one transaction, and only then answers the client.
+- **Read.** A new reader pulls every page and boots Postgres on them. After that it follows in place: it pulls what
+  changed, then `fanout_follow()` makes the running Postgres drop its cached pages, transaction statuses and
+  catalogs, and adopt the writer's next transaction id. No reboot, no WAL replay.
+- **Read-only.** A reader is held in Postgres's hot-standby state, so it cannot write WAL or assign transaction ids.
 - **Fencing.** A starting writer takes a new epoch. The store rejects publishes from any older epoch.
 - **Failure.** If a publish fails, the writer's Postgres is ahead of the store, so the object restarts from the store.
   A client whose write got no answer cannot know whether it committed, as with any Postgres.
 
 ## Commands
 
-    npm install && npm run engine   # patched wasm, captured modules, empty cluster (all in engine/)
     npm test                        # version log and file system, on real PGlite in Node
     npm run torture                 # five scenarios under load and kills, about 45 s; SECONDS=n to change
     npm run latency                 # quiet timings and memory by database size; run it alone
@@ -31,16 +32,29 @@ Going over stops every SQLite Durable Object in the account until 00:00 UTC; `RO
 
 `sabotaged-control` in the torture test drops pages on purpose and passes only if the checks catch it.
 
+## Building the engine
+
+`patches/postgres-pglite.patch` (about 150 lines, mostly `fanout.c`) adds the flush and follow functions to Postgres.
+Check out the sources at the exact commits, since PGlite's JavaScript hard-codes addresses from its own wasm:
+
+    git clone https://github.com/electric-sql/postgres-pglite    # at ff7e84124edf, then git apply the patch
+    git clone https://github.com/electric-sql/pglite pglite-js   # at tag @electric-sql/pglite@0.5.10
+    npm install
+    [BUILD_HOST=host] tools/build-engine.sh ../postgres-pglite   # Docker, a few minutes
+    node tools/bundle-pglite.mjs ../pglite-js                    # installs it over node_modules; redo after npm install
+    npm run engine                                               # memory floor, captured modules, empty cluster
+
 ## Limits
 
-- A reader moves forward by rebooting Postgres, so refreshing interrupts its queries.
+- Publishing complete pages costs more than publishing WAL alone: 4 to 7 pages for a small transaction, not 1 or 2.
+- Role and database settings (`ALTER ROLE ... SET`) reach a reader only when it next boots.
 - Every reader holds a full copy, so one object's storage limit still caps the database. Fetching pages lazily is
   the open problem: Postgres reads synchronously, and another object can only be reached asynchronously.
 - Old versions are never deleted.
 - The HTTP API includes crash hooks. It is closed unless an `API_TOKEN` secret is set.
 - Local `workerd` runs everything on one thread and does not enforce 128 MB; only a deployment shows either.
 
-## Measured on Cloudflare (2026-12-23, one run)
+## Measured on Cloudflare (2026-12-23, one run, before in-place refresh: readers still rebooted)
 
 - 67 checked reads and 64 acknowledged writes, 4 forced writer crashes: no violations.
 - Medians including the network: write 49 ms, refresh and read 362 ms (p95 778 ms).

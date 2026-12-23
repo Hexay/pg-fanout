@@ -56,29 +56,41 @@ export abstract class Replica extends DurableObject<Env> {
     return result;
   }
 
-  /** Safe to interrupt: the version only advances after the last part, and parts can be re-applied. */
-  protected async pullTo(version: number) {
-    const from = this.base.version();
-    if (from >= version) return;
-    let cursor: PageCursor | undefined;
-    do {
-      const part = (await this.store.pull(from, version, cursor)) as PullPart;
-      if (this.sabotaged) part.delta.pages = part.delta.pages.filter(() => Math.random() > SABOTAGE_DROP_RATE);
-      this.ctx.storage.transactionSync(() => {
-        this.base.apply(part.delta);
-        if (!part.next) this.base.setVersion(version);
-      });
-      cursor = part.next;
-    } while (cursor);
+  protected async fetchPart(after: number, version?: number, cursor?: PageCursor) {
+    const part = (await this.store.pull(after, version, cursor)) as PullPart;
+    if (this.sabotaged) part.delta.pages = part.delta.pages.filter(() => Math.random() > SABOTAGE_DROP_RATE);
+    return part;
   }
 
-  protected async startPostgres() {
+  protected applyPart({ delta, next, version }: PullPart) {
+    this.ctx.storage.transactionSync(() => {
+      this.base.apply(delta);
+      if (!next) this.base.setVersion(version);
+    });
+  }
+
+  /**
+   * Brings the base to the store's newest version, or to `version`.
+   * Safe to interrupt: the version only advances after the last part, and parts can be re-applied.
+   */
+  protected async pull(version?: number) {
+    const from = this.base.version();
+    let part = await this.fetchPart(from, version);
+    this.applyPart(part);
+    while (part.next) {
+      part = await this.fetchPart(from, part.version, part.next);
+      this.applyPart(part);
+    }
+    return part.horizon;
+  }
+
+  protected async startPostgres(extraSettings?: string[]) {
     this.pg = undefined;
     // One memory for the object's lifetime: a new one per boot piles up far past 128 MB before V8 collects it.
     if (this.memory) new Uint8Array(this.memory.buffer).fill(0);
     else this.memory = newPostgresMemory();
     this.fs = new PageFS(this.base, this.memory);
-    this.pg = await bootPostgres(this.fs);
+    this.pg = await bootPostgres(this.fs, extraSettings);
     return this.pg;
   }
 }

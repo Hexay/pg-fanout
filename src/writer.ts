@@ -1,5 +1,5 @@
 import type { PGlite } from "@electric-sql/pglite";
-import { isEmpty } from "./delta";
+import { flushPages } from "./follow";
 import { lastRows, Replica, type Rows, type Vitals } from "./replica";
 import { CHECKPOINT_AFTER_WAL_BYTES } from "./settings";
 
@@ -25,7 +25,7 @@ export class Writer extends Replica {
       } catch (error) {
         // An earlier statement in the batch may have committed, so publish before reporting.
         if (pg.isInTransaction()) await pg.exec("rollback");
-        await this.publish();
+        await this.publish(pg);
         throw error;
       }
       if (pg.isInTransaction()) {
@@ -33,7 +33,7 @@ export class Writer extends Replica {
         throw new Error("a write must end its own transaction");
       }
       await this.checkpointIfDue(pg);
-      return { rows, ...(await this.publish()), ...this.vitals() };
+      return { rows, ...(await this.publish(pg)), ...this.vitals() };
     });
   }
 
@@ -46,7 +46,7 @@ export class Writer extends Replica {
   private async takeOver() {
     const { epoch, head } = await this.store.acquireEpoch();
     this.epoch = epoch;
-    await this.pullTo(head);
+    await this.pull(head);
     return this.startPostgres();
   }
 
@@ -55,13 +55,15 @@ export class Writer extends Replica {
     if ((rows[0]?.bytes ?? 0) > CHECKPOINT_AFTER_WAL_BYTES) await pg.exec("checkpoint");
   }
 
-  private async publish() {
+  private async publish(pg: PGlite) {
+    // A commit always writes WAL, so an untouched file system means nothing was committed.
+    if (!this.fs!.hasChanges()) return { version: this.base.version(), publishedPages: 0 };
+    const horizon = flushPages(pg);
     const delta = this.fs!.takeDelta();
-    if (isEmpty(delta)) return { version: this.base.version(), publishedPages: 0 };
     this.maybeCrash("before-publish");
     let version: number;
     try {
-      const publishing = this.store.publish(this.epoch, this.base.version(), delta);
+      const publishing = this.store.publish(this.epoch, this.base.version(), delta, horizon);
       if (this.crashAt === "during-publish") await Promise.race([publishing, scheduler.wait(Math.random() * 3)]);
       this.maybeCrash("during-publish");
       version = await publishing;

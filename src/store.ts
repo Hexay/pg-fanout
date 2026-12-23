@@ -1,6 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import template from "../engine/template.bin";
-import { decodeDelta, type Delta } from "./delta";
+import { decodeDelta, type Delta, type Horizon } from "./delta";
 import { DurableSql } from "./sql-base";
 import { type PageCursor, VersionLog } from "./version-log";
 
@@ -27,19 +27,15 @@ export class PageStore extends DurableObject<Env> {
     });
   }
 
-  head() {
-    return this.log.head();
-  }
-
   acquireEpoch() {
     return { epoch: this.log.acquireEpoch(), head: this.log.head() };
   }
 
-  publish(epoch: number, base: number, delta: Delta) {
-    return this.ctx.storage.transactionSync(() => this.log.publish(epoch, base, delta));
+  publish(epoch: number, base: number, delta: Delta, horizon: Horizon) {
+    return this.ctx.storage.transactionSync(() => this.log.publish(epoch, base, delta, horizon));
   }
 
-  pull(after: number, upTo: number, cursor?: PageCursor) {
+  pull(after: number, upTo?: number, cursor?: PageCursor) {
     return this.log.pull(after, upTo, cursor);
   }
 

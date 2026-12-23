@@ -49,13 +49,13 @@ const sharedBundle = { arrayBuffer: async () => pgliteData } as Blob;
 export const newPostgresMemory = () => new WebAssembly.Memory({ initial: INITIAL_PAGES, maximum: MAXIMUM_PAGES });
 
 /** `fs` must have been given its own memory; PGlite's default allocation is shrunk to nothing. */
-export const bootPostgres = (fs: PageFS) =>
+export const bootPostgres = (fs: PageFS, extraSettings: string[] = []) =>
   withoutNodeGlobal(() =>
     PGlite.create({
       fs,
       pgliteWasmModule: pgliteWasm,
       fsBundle: sharedBundle,
       initialMemory: WASM_PAGE,
-      postgresqlconf: POSTGRES_SETTINGS,
+      postgresqlconf: [...POSTGRES_SETTINGS, ...extraSettings],
     }),
   );

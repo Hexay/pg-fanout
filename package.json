@@ -17,6 +17,10 @@
   "devDependencies": {
     "@types/emscripten": "^1.41.6",
     "@types/node": "^22",
+    "async-mutex": "^0.4.1",
+    "buffer": "^6.0.3",
+    "esbuild": "^0.28.2",
+    "tinytar": "^0.1.0",
     "tsx": "^4.23.16",
     "typescript": "^5.9.0",
     "wrangler": "^4.177.0"
