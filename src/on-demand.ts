@@ -126,7 +126,8 @@ export class OnDemandBase implements PageBase {
     if (first && isIndexPage(first) && !this.indexFetch.has(ino)) this.indexFetch.set(ino, FIRST_FETCH_PAGES * 2);
   }
 
-  private forgetWanted() {
+  /** For when nobody waits for them any more. */
+  forgetWanted() {
     this.wanted.clear();
     this.needed = undefined;
   }

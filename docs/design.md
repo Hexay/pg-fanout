@@ -47,6 +47,9 @@ Each trip to the store costs far more than the pages it carries, so a trip gets 
 
 A join that looks up one row at a time announces nothing, and still takes about one trip per row.
 
+Postgres starts by replaying recent WAL, and cannot pause while it does. It need not: the writer saves every page before
+it publishes a version, so a page in the store already contains all of the WAL. Replay skips the pages that are missing.
+
 ## Fencing
 
 A starting writer takes a new epoch from the store, which then rejects publishes from any older epoch.

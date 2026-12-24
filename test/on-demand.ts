@@ -26,12 +26,35 @@ const QUERIES: [string, string][] = [
   ["external sort and join", "select count(*)::int as n from (select a.id from t a join t b on a.id = b.id + 1 order by a.v desc) s"],
 ];
 
+/** One table with every kind of index, small enough that all changes to it are still in the WAL a reader starts from. */
+const KINDS = `create table kinds (id int primary key, tags int[], h int, p point, b int, s text, e vector(3));
+  create index kinds_gin on kinds using gin (tags); create index kinds_hash on kinds using hash (h); create index kinds_gist on kinds using gist (p);
+  create index kinds_brin on kinds using brin (b); create index kinds_spgist on kinds using spgist (s); create index kinds_hnsw on kinds using hnsw (e vector_l2_ops);
+  insert into kinds select g, array[g % 50, g % 7], g % 97, point(g % 40, g % 30), g, md5(g::text), array[g % 11, g % 13, g % 17]::vector from generate_series(1, 1500) g`;
+const CHANGE_KINDS = [
+  "update kinds set tags = tags || 99, h = h + 1, p = point(p[0] + 1, p[1]), s = s || 'x', e = e + '[1,0,0]' where id % 3 = 0; delete from kinds where id % 5 = 0 or id > 1200",
+  "vacuum kinds",
+  "vacuum full pg_class",
+  "create table later (id int); insert into later select generate_series(1, 300); update kinds set b = b + 5 where id % 7 = 0",
+];
+const byIndex = (index: string, sql: string): [string, string] => [index, `set enable_seqscan = off; ${sql}; reset enable_seqscan`];
+const KINDS_QUERIES: [string, string][] = [
+  ["everything", "select count(*)::int as n, sum(hashtext(kinds::text))::text as hash, (select count(*)::int from later) as later from kinds"],
+  byIndex("gin", "select count(*)::int as n, sum(id)::int as ids from kinds where tags @> array[99]"),
+  byIndex("hash", "select count(*)::int as n, sum(id)::int as ids from kinds where h = 13"),
+  byIndex("gist", "select count(*)::int as n, sum(id)::int as ids from kinds where p <@ box '((3,3),(20,20))'"),
+  byIndex("brin", "select count(*)::int as n, sum(id)::int as ids from kinds where b between 300 and 700"),
+  byIndex("spgist", "select count(*)::int as n, sum(id)::int as ids from kinds where s ^@ 'a'"),
+  byIndex("hnsw", "select sum(d)::float8 as distances from (select e <-> '[4,5,6]' as d from kinds order by d limit 10) nearest"),
+  ["catalogs", "select count(*)::int as n, sum(relpages)::int as pages from pg_class"],
+];
+
 /** Shapes whose pages Postgres announces. One trip per row would take 50 or more. */
 const BATCHED = /list of keys|range of another index/;
 const MOST_BATCHED_TRIPS = 12;
 
-async function compare(step: string, version: number) {
-  for (const [name, sql] of QUERIES) {
+async function compare(step: string, version: number, queries = QUERIES) {
+  for (const [name, sql] of queries) {
     const before = await run("d1", "select 1", version);
     const full = await run("r1", sql, version);
     const onDemand = await run("d1", sql, version);
@@ -64,6 +87,17 @@ try {
   ({ version } = await run("w1", "reindex table t"));
   await server.post("big/d1/crash");
   await compare("after rewriting an index and pg_class, and a restart", version);
+
+  await run("w1", `create extension vector; ${KINDS}`);
+  await run("w1", "checkpoint");
+  for (const sql of CHANGE_KINDS) ({ version } = await run("w1", sql));
+  await server.post("big/d1/crash");
+  await compare("restarted with every kind of change to replay", version, KINDS_QUERIES);
+  ({ version } = await run("w1", "update t set k = k + 1 where id % 500 = 3"));
+  await server.post("big/d1/crash");
+  // Only the rewritten pg_class has to be fetched, not the 240 rows' pages.
+  const restarted = await run("d1", "select 1", version);
+  assert.ok(restarted.fetchTrips <= 3, `starting took ${restarted.fetchTrips} trips`);
 
   const error = await server.post(`big/d1?atLeast=${version}`, "select 1 / (count(*) - count(*)) from t");
   assert.match(error.body.error, /division by zero/);

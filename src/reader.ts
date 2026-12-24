@@ -122,14 +122,19 @@ export class Reader extends Replica {
   }
 
   private async start() {
-    const { horizon } = await this.pull();
-    return this.bootAt(horizon);
-  }
-
-  private async bootAt(horizon?: Horizon) {
-    const pg = await this.boot();
-    this.show(horizon ?? flushPages(pg));
-    return pg;
+    for (let attempt = 1; ; attempt++) {
+      const { horizon } = await this.pull();
+      try {
+        const pg = await this.boot();
+        this.onDemand?.forgetWanted();
+        this.show(horizon ?? flushPages(pg));
+        return pg;
+      } catch (error) {
+        const failure = this.onDemand?.takeFailure();
+        if (!failure) throw error;
+        if (attempt === FETCH_ATTEMPTS) throw new Error(`could not fetch pages: ${failure}`);
+      }
+    }
   }
 
   /** Booting cannot wait for a page. Only a rewritten catalog can be missing then: get it and boot again. */
@@ -157,7 +162,7 @@ export class Reader extends Replica {
       const pg = this.pg;
       this.pg = undefined;
       const { horizon, restarted } = await this.pull();
-      if (restarted) return void (await this.bootAt(horizon));
+      if (restarted) return void (await this.start());
       this.pg = pg;
       this.show(horizon);
     });

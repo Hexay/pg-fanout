@@ -18,7 +18,7 @@ export const FOLD_LIMITS = { above: 12 * MB, keep: 4 * MB };
 export const READER_SETTINGS = ["wal_log_hints = on"];
 
 /** Lets scans announce the pages they will need, so that one trip to the store gets many. */
-export const ON_DEMAND_SETTINGS = ["effective_io_concurrency = 200"];
+export const ON_DEMAND_SETTINGS = ["effective_io_concurrency = 200", "recovery_prefetch = off"];
 
 export const POSTGRES_SETTINGS = [
   "shared_buffers = 16MB",

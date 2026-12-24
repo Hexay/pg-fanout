@@ -69,10 +69,10 @@ index 48f10be..2aa628f 100644
   * Make sure that CLOG has room for a newly-allocated XID.
 diff --git a/src/backend/access/transam/fanout.c b/src/backend/access/transam/fanout.c
 new file mode 100644
-index 0000000..2c5e1c6
+index 0000000..ad0052a
 --- /dev/null
 +++ b/src/backend/access/transam/fanout.c
-@@ -0,0 +1,143 @@
+@@ -0,0 +1,160 @@
 +/*-------------------------------------------------------------------------
 + *
 + * fanout.c
@@ -94,6 +94,7 @@ index 0000000..2c5e1c6
 +#include "access/transam.h"
 +#include "access/xact.h"
 +#include "access/xlog.h"
++#include "access/xlogutils.h"
 +#include "miscadmin.h"
 +#include "port/pg_iovec.h"
 +#include "storage/fanout.h"
@@ -182,9 +183,14 @@ index 0000000..2c5e1c6
 + */
 +extern int	fanout_fetch(void) __attribute__((import_module("fanout"), import_name("fetch")));
 +
++bool		fanout_skipped_redo = false;
++
 +/*
 + * pg_preadv() for relation files, whose pages may not be here yet: the file
 + * system reports that as EAGAIN.
++ *
++ * Redo does not need them.  The writer flushes every page before it publishes,
++ * so wherever a missing page is, it already contains all of the WAL.
 + */
 +ssize_t
 +fanout_preadv(int fd, const struct iovec *iov, int iovcnt, pgoff_t offset)
@@ -193,6 +199,17 @@ index 0000000..2c5e1c6
 +
 +	while ((result = pg_preadv(fd, iov, iovcnt, offset)) < 0 && errno == EAGAIN)
 +	{
++		if (InRecovery)
++		{
++			result = 0;
++			for (int i = 0; i < iovcnt; i++)
++			{
++				memset(iov[i].iov_base, 0, iov[i].iov_len);
++				result += iov[i].iov_len;
++			}
++			fanout_skipped_redo = true;
++			return result;
++		}
 +		if (fanout_fetch() != 0)
 +		{
 +			errno = EIO;
@@ -267,10 +284,27 @@ index 4b2a285..13172e3 100644
   * Remove all segments before the one holding the passed page number
   *
 diff --git a/src/backend/access/transam/xlog.c b/src/backend/access/transam/xlog.c
-index 0993d8a..4d582cf 100644
+index 0993d8a..a755ad6 100644
 --- a/src/backend/access/transam/xlog.c
 +++ b/src/backend/access/transam/xlog.c
-@@ -6402,6 +6402,19 @@ RecoveryInProgress(void)
+@@ -83,6 +83,7 @@
+ #include "replication/walreceiver.h"
+ #include "replication/walsender.h"
+ #include "storage/bufmgr.h"
++#include "storage/fanout.h"
+ #include "storage/fd.h"
+ #include "storage/ipc.h"
+ #include "storage/large_object.h"
+@@ -5886,6 +5887,8 @@ StartupXLOG(void)
+ 		 * We're all set for replaying the WAL now. Do it.
+ 		 */
+ 		PerformWalRecovery();
++		if (fanout_skipped_redo)
++			DropEmptyBuffers();
+ 		performedWalRecovery = true;
+ 	}
+ 	else
+@@ -6402,6 +6405,19 @@ RecoveryInProgress(void)
  	}
  }
  
@@ -290,6 +324,28 @@ index 0993d8a..4d582cf 100644
  /*
   * Returns current recovery state from shared memory.
   *
+diff --git a/src/backend/access/transam/xlogutils.c b/src/backend/access/transam/xlogutils.c
+index 0d67f25..f6616ab 100644
+--- a/src/backend/access/transam/xlogutils.c
++++ b/src/backend/access/transam/xlogutils.c
+@@ -24,6 +24,7 @@
+ #include "access/xlog_internal.h"
+ #include "access/xlogutils.h"
+ #include "miscadmin.h"
++#include "storage/fanout.h"
+ #include "storage/fd.h"
+ #include "storage/smgr.h"
+ #include "utils/hsearch.h"
+@@ -557,7 +558,8 @@ recent_buffer_fast_path:
+ 		if (PageIsNew(page))
+ 		{
+ 			ReleaseBuffer(buffer);
+-			log_invalid_page(rlocator, forknum, blkno, true);
++			if (!fanout_skipped_redo)
++				log_invalid_page(rlocator, forknum, blkno, true);
+ 			return InvalidBuffer;
+ 		}
+ 	}
 diff --git a/src/backend/optimizer/path/costsize.c b/src/backend/optimizer/path/costsize.c
 index a290a3e..2e067e0 100644
 --- a/src/backend/optimizer/path/costsize.c
@@ -349,7 +405,7 @@ index 7d11d40..271183a 100644
  			break;
  		case PGAIO_OP_WRITEV:
 diff --git a/src/backend/storage/buffer/bufmgr.c b/src/backend/storage/buffer/bufmgr.c
-index 9a771c8..6e5fb42 100644
+index 9a771c8..9e52ec5 100644
 --- a/src/backend/storage/buffer/bufmgr.c
 +++ b/src/backend/storage/buffer/bufmgr.c
 @@ -4041,6 +4041,10 @@ InitBufferManagerAccess(void)
@@ -363,6 +419,32 @@ index 9a771c8..6e5fb42 100644
  	memset(&PrivateRefCountArray, 0, sizeof(PrivateRefCountArray));
  
  	hash_ctl.keysize = sizeof(int32);
+@@ -4937,6 +4941,25 @@ DropDatabaseBuffers(Oid dbid)
+ 	}
+ }
+ 
++/*
++ * Drop clean buffers that hold an empty page, because the real one may not be
++ * empty.  See fanout_preadv().
++ */
++void
++DropEmptyBuffers(void)
++{
++	for (int i = 0; i < NBuffers; i++)
++	{
++		BufferDesc *bufHdr = GetBufferDescriptor(i);
++		uint32		buf_state = LockBufHdr(bufHdr);
++
++		if ((buf_state & (BM_VALID | BM_DIRTY)) == BM_VALID && PageIsNew(BufHdrGetBlock(bufHdr)))
++			InvalidateBuffer(bufHdr);	/* releases spinlock */
++		else
++			UnlockBufHdr(bufHdr, buf_state);
++	}
++}
++
+ /* ---------------------------------------------------------------------
+  *		FlushRelationBuffers
+  *
 diff --git a/src/backend/storage/file/fd.c b/src/backend/storage/file/fd.c
 index 36eb6c4..b8c8246 100644
 --- a/src/backend/storage/file/fd.c
@@ -442,12 +524,24 @@ index f20f5ed..8007c25 100644
  extern RecoveryState GetRecoveryState(void);
  extern bool XLogInsertAllowed(void);
  extern XLogRecPtr GetXLogInsertRecPtr(void);
+diff --git a/src/include/storage/bufmgr.h b/src/include/storage/bufmgr.h
+index 41fdc1e..712c562 100644
+--- a/src/include/storage/bufmgr.h
++++ b/src/include/storage/bufmgr.h
+@@ -279,6 +279,7 @@ extern void DropRelationBuffers(struct SMgrRelationData *smgr_reln,
+ extern void DropRelationsAllBuffers(struct SMgrRelationData **smgr_reln,
+ 									int nlocators);
+ extern void DropDatabaseBuffers(Oid dbid);
++extern void DropEmptyBuffers(void);
+ 
+ #define RelationGetNumberOfBlocks(reln) \
+ 	RelationGetNumberOfBlocksInFork(reln, MAIN_FORKNUM)
 diff --git a/src/include/storage/fanout.h b/src/include/storage/fanout.h
 new file mode 100644
-index 0000000..42f6055
+index 0000000..32538c2
 --- /dev/null
 +++ b/src/include/storage/fanout.h
-@@ -0,0 +1,16 @@
+@@ -0,0 +1,19 @@
 +/*-------------------------------------------------------------------------
 + *
 + * fanout.h
@@ -461,6 +555,9 @@ index 0000000..42f6055
 +struct iovec;
 +
 +extern ssize_t fanout_preadv(int fd, const struct iovec *iov, int iovcnt, pgoff_t offset);
++/* Redo came across pages that are not here, and read them as empty. */
++extern bool fanout_skipped_redo;
++
 +extern int	fanout_prefetch(int fd, pgoff_t offset, pgoff_t amount);
 +
 +#endif							/* FANOUT_H */
