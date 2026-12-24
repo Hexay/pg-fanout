@@ -10,7 +10,7 @@ Storage is separate from compute, so you add read capacity by adding readers.
 ## Install
 
 ```sh
-npm install https://github.com/Hexay/pg-fanout/releases/download/v0.1.0/pg-fanout-0.1.0.tgz
+npm install pg-fanout
 ```
 
 Export the three Durable Objects from your Worker, and connect to a database by name:

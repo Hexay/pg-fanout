@@ -10,6 +10,13 @@ const SCALING_MS = 6000;
 const CALLS_PER_READER = 2;
 const BUSY_QUERY = "select count(*)::int as n, sum(hashtext(md5(g::text)))::text as h from generate_series(1, 40000) g";
 
+const ON_DEMAND_QUERIES = [
+  ["one row by key", "select id, length(v) as n from t where id = 15000"],
+  ["20 scattered rows", "select count(*)::int as n, sum(hashtext(v))::text as h from t where id = any (select g * 911 from generate_series(1, 20) g)"],
+  ["inside an exception handler", "do $$ begin perform count(*) from t where id between 5000 and 5200 and v <> ''; raise exception 'x'; exception when others then null; end $$; select max(id) as top from t"],
+  ["whole table", "select count(*)::int as n, sum(hashtext(v))::text as h from t"],
+] as const;
+
 const url = process.env.URL;
 const local = url ? undefined : new Server(8831);
 const api: Api = local ?? new Api(url!, process.env.TOKEN ?? "");
@@ -41,7 +48,7 @@ const watched = new (class extends Api {
     if (!reply.ok) {
       const message = String(reply.body.error).slice(0, 140);
       errors.set(message, (errors.get(message) ?? 0) + 1);
-    } else if (object.endsWith("/stats")) countRows("store", reply.body.rowsWritten);
+    } else if (object.endsWith("/stats")) countRows(object, reply.body.rowsWritten);
     else if (reply.body?.instance) {
       instances.set(object, (instances.get(object) ?? new Set()).add(reply.body.instance));
       countRows(`${object}#${reply.body.instance}`, reply.body.rowsWritten);
@@ -58,6 +65,29 @@ async function readsPerSecond(readers: number) {
   };
   await Promise.all(Array.from({ length: readers * CALLS_PER_READER }, (_, i) => loop((i % readers) + 1)));
   return done / (SCALING_MS / 1000);
+}
+
+/** The same queries on the writer and on a reader that has to fetch every table page, in a database of their own. */
+async function onDemand() {
+  const ask = async (target: string, sql: string) => {
+    const reply = await watched.post(`${db}x/${target}`, sql);
+    if (!reply.ok) throw new Error(`${target}: ${reply.body.error}`);
+    return reply;
+  };
+  await ask("w1", "create table t (id int primary key, v text)");
+  for (let i = 0; i < 4; i++) await ask("w1", `insert into t select g, repeat(md5(g::text), 12) from generate_series(${i * 5000 + 1}, ${i * 5000 + 5000}) g`);
+  const { version } = (await ask("w1", "select 1")).body;
+  const boot = await ask(`d1?atLeast=${version}`, "select 1");
+  console.log(`on demand: first boot ${Math.round(boot.ms)} ms, ${boot.body.rowsWritten} rows written`);
+  let fetched = boot.body.fetchedPages;
+  for (const [name, sql] of ON_DEMAND_QUERIES) {
+    const expected = (await ask("w1", sql)).body.rows;
+    const [cold, warm] = [await ask("d1", sql), await ask("d1", sql)];
+    if (JSON.stringify(cold.body.rows) !== JSON.stringify(expected)) throw new Error(`on demand, ${name}: ${JSON.stringify(cold.body.rows)} instead of ${JSON.stringify(expected)}`);
+    console.log(`on demand: ${name}: ${cold.body.fetchedPages - fetched} pages, ${Math.round(cold.ms)} ms; again ${Math.round(warm.ms)} ms`);
+    fetched = warm.body.fetchedPages;
+  }
+  await watched.request("GET", `${db}x/stats`);
 }
 
 function report(phase: string) {
@@ -96,6 +126,7 @@ try {
     await bank.check("r2", true);
   }
   await bank.checkDurability("r1");
+  await onDemand();
   await watched.request("GET", `${db}/stats`);
   report("writer crashes, 4 asked for");
   console.log(`${bank.reads} checked reads, ${bank.acked.size} acknowledged writes, ${bank.violations.length} violations ${bank.violations.slice(0, 3)}`);

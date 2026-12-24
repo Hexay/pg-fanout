@@ -27,14 +27,14 @@ It includes crash hooks, so do not leave it deployed. It refuses everything unle
 URL=https://... TOKEN=... npm run deployed
 ```
 
-This writes about 13,500 rows against the Free plan's 100,000 a day. `ROW_BUDGET` caps the run. Without `URL` it runs
+This writes about 25,000 rows against the Free plan's 100,000 a day. `ROW_BUDGET` caps the run. Without `URL` it runs
 against a local server.
 
 ## Rebuilding Postgres
 
 Only needed to change Postgres itself: `npm install` uses the prebuilt `vendor/pglite-fanout.tgz`, a modified
-PGlite 0.5.10. The changes are in
-`patches/postgres-pglite.patch`, mostly `fanout.c`, and `patches/pglite.patch`, which lets a query pause.
+PGlite 0.5.10. The changes are in `patches/postgres-pglite.patch`, mostly `fanout.c`, and `patches/pglite.patch`, which
+lets a query pause.
 
 Use these exact versions, because PGlite's JavaScript hard-codes addresses from its own WebAssembly:
 
@@ -50,5 +50,4 @@ npm run engine                               # regenerates engine/
 
 ## Releasing
 
-`npm pack` builds the package. Attach the file to a GitHub release, and update the version in the README and in
-`examples/team-notes/package.json`.
+Raise the version, then run `npm publish`, which builds the package first. Attach the same file to a GitHub release.
