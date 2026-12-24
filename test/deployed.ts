@@ -67,13 +67,15 @@ async function readsPerSecond(readers: number) {
   return done / (SCALING_MS / 1000);
 }
 
-/** The same queries on the writer and on a reader that has to fetch every table page, in a database of their own. */
+/** In a database apart from the bank's. */
+async function ask(target: string, sql: string) {
+  const reply = await watched.post(`${db}x/${target}`, sql);
+  if (!reply.ok) throw new Error(`${target}: ${reply.body.error}`);
+  return reply;
+}
+
+/** The same queries on the writer and on a reader that has to fetch every table page. */
 async function onDemand() {
-  const ask = async (target: string, sql: string) => {
-    const reply = await watched.post(`${db}x/${target}`, sql);
-    if (!reply.ok) throw new Error(`${target}: ${reply.body.error}`);
-    return reply;
-  };
   await ask("w1", "create table t (id int primary key, v text)");
   for (let i = 0; i < 4; i++) await ask("w1", `insert into t select g, repeat(md5(g::text), 12) from generate_series(${i * 5000 + 1}, ${i * 5000 + 5000}) g`);
   const { version } = (await ask("w1", "select 1")).body;
@@ -93,6 +95,33 @@ async function onDemand() {
   const rows = sql.split("\n").filter((line) => line.startsWith("('")).length;
   if (rows !== 20_000 || !sql.endsWith("-- Export complete\n")) throw new Error(`the export has ${rows} rows and ends with ${sql.slice(-200)}`);
   console.log(`export: ${(sql.length / 1e6).toFixed(1)} MB in ${Math.round(performance.now() - started)} ms`);
+}
+
+async function vectors() {
+  const vector = "(select array_agg((hashint4(g * 1000 + i) / 2147483648.0)::real order by i) from generate_series(1, 48) i)::vector";
+  await ask("w1", `create extension vector; create table item (id int, spot vector(48)); insert into item select g, ${vector} from generate_series(1, 1000) g`);
+  const build = await ask("w1", "create index on item using hnsw (spot vector_cosine_ops)");
+  const nearest = "set enable_seqscan = off; select id from item order by spot <=> (select spot from item where id = 500) limit 10";
+  const expected = (await ask("w1", nearest)).body;
+  const found = await ask(`d1?atLeast=${expected.version}`, nearest);
+  if (expected.rows.length !== 10 || JSON.stringify(found.body.rows) !== JSON.stringify(expected.rows)) throw new Error(`pgvector: ${JSON.stringify([found.body.rows, expected.rows])}`);
+  console.log(`pgvector: index over 1,000 rows built in ${Math.round(build.ms)} ms, on-demand search ${Math.round(found.ms)} ms`);
+}
+
+/** V8's stack may differ between here and a deployment, so both the limit and what happens past it need checking there. */
+async function crashes() {
+  const { version } = (await ask("w1", "create function forever(n int) returns int language plpgsql as $$ begin return forever(n + 1); end $$")).body;
+  const nested = `select 'a' ~ '${"(".repeat(20_000)}a${")".repeat(20_000)}'`;
+  for (const target of ["w1", "d1"]) {
+    const { instance } = (await ask(`${target}?atLeast=${version}`, "select 1")).body;
+    for (const [sql, expected] of [["select forever(1)", "stack depth limit exceeded"], [nested, "Postgres crashed"]] as const) {
+      const { body } = await watched.post(`${db}x/${target}`, sql);
+      if (!String(body.error).includes(expected)) throw new Error(`${target} should say "${expected}": ${JSON.stringify(body).slice(0, 300)}`);
+    }
+    const after = await ask(target, "select count(*)::int as n from t");
+    if (after.body.rows[0].n !== 20_000 || after.body.version < version) throw new Error(`${target} after a crash: ${JSON.stringify(after.body)}`);
+    console.log(`${target}: Postgres crashed and was back in ${Math.round(after.ms)} ms${after.body.instance === instance ? "" : ", but the object restarted too"}`);
+  }
 }
 
 function report(phase: string) {
@@ -132,9 +161,12 @@ try {
   }
   await bank.checkDurability("r1");
   await onDemand();
+  await vectors();
+  await crashes();
   await watched.request("GET", `${db}/stats`);
   report("writer crashes, 4 asked for");
   console.log(`${bank.reads} checked reads, ${bank.acked.size} acknowledged writes, ${bank.violations.length} violations ${bank.violations.slice(0, 3)}`);
+  if (bank.violations.length) process.exitCode = 1;
 } finally {
   await local?.dispose();
 }
