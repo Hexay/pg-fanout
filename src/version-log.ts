@@ -23,9 +23,9 @@ const firstSeq = (version: number) => version * ROWS_PER_VERSION;
 const versionOf = (seq: number) => Math.floor(seq / ROWS_PER_VERSION);
 
 /** Where a pull has got to: walking folded pages changed after a version, or replaying log rows. */
-export type PullCursor = { walk: "pages"; after: number; folded: number; key: number } | { walk: "log"; complete: number; seq: number };
+export type PullCursor = { floor: number } & ({ walk: "pages"; after: number; folded: number; key: number } | { walk: "log"; complete: number; seq: number });
 
-export type PullPart = { delta: Delta; /** Changed table pages may be missing. */ lossy?: boolean } & (
+export type PullPart = { delta: Delta; /** Changed table pages may be missing. */ lossy?: boolean; /** Drop everything held so far, then apply this. */ restart?: boolean } & (
   | { next: PullCursor; version?: undefined }
   | { next?: undefined; version: number }
 );
@@ -68,6 +68,18 @@ export class VersionLog {
       this.sql.exec("DELETE FROM staged");
     });
     return epoch;
+  }
+
+  /** Continues a rewound log as `version`. Copies of anything older may hold lost commits, so pulls start those over. */
+  resumeAs(version: number, epoch: number, at: number) {
+    if (this.floor() >= version) return;
+    this.sql.transaction(() => {
+      const horizon = this.horizonOf(this.head());
+      this.sql.exec("DELETE FROM staged");
+      this.insertRows("log", firstSeq(version), { nodes: [], cuts: [], pages: [], horizon, at });
+      this.setMeta("floor", version);
+      this.setMeta("epoch", epoch);
+    });
   }
 
   /** Keeps the first parts of a large commit out of sight until `publish` brings the last one. */
@@ -115,14 +127,18 @@ export class VersionLog {
    * newest one at that moment. Commits and folds may happen between parts, because whatever an earlier part
    * missed is sent again by a later one. With `catalogsOnly`, folded pages of tables are left out.
    */
-  pull(after: number, cursor: PullCursor = this.resume(after), catalogsOnly = false): PullPart {
+  pull(after: number, cursor?: PullCursor, catalogsOnly = false): PullPart {
+    const floor = this.floor();
+    // Version 0 too: a pull that was cut short may have left pages behind.
+    if (cursor ? cursor.floor !== floor : after < floor) return { ...this.pull(0, this.resume(0), catalogsOnly), restart: true };
+    cursor ??= this.resume(after);
     if (cursor.walk === "log" && cursor.complete < this.folded()) cursor = this.resume(cursor.complete);
     return cursor.walk === "pages" ? this.pullPages(cursor, catalogsOnly) : this.pullLog(cursor);
   }
 
   /** `count` pages of one file as of `version`, or `undefined` if that version was folded into a newer one. */
   readPages(version: number, ino: number, from: number, count: number) {
-    return version < this.folded() ? undefined : this.history.read(firstSeq(version + 1), ino, from, count);
+    return version < Math.max(this.folded(), this.floor()) ? undefined : this.history.read(firstSeq(version + 1), ino, from, count);
   }
 
   isFoldDue({ above }: FoldLimits) {
@@ -163,9 +179,9 @@ export class VersionLog {
   }
 
   private resume(after: number): PullCursor {
-    const folded = this.folded();
-    if (after >= folded) return { walk: "log", complete: after, seq: firstSeq(after + 1) - 1 };
-    return { walk: "pages", after, folded, key: BEFORE_FIRST_KEY };
+    const [folded, floor] = [this.folded(), this.floor()];
+    if (after >= folded) return { floor, walk: "log", complete: after, seq: firstSeq(after + 1) - 1 };
+    return { floor, walk: "pages", after, folded, key: BEFORE_FIRST_KEY };
   }
 
   private pullPages(cursor: PullCursor & { walk: "pages" }, catalogsOnly: boolean): PullPart {
@@ -199,12 +215,12 @@ export class VersionLog {
     return rows;
   }
 
-  private pullLog({ complete, seq }: PullCursor & { walk: "log" }): PullPart {
+  private pullLog({ floor, complete, seq }: PullCursor & { walk: "log" }): PullPart {
     const { merged, last = seq } = this.readLog(seq, Infinity);
     const delta = merged.toDelta();
     const [more] = this.sql.exec("SELECT 1 FROM log WHERE seq > ? LIMIT 1", last);
     // The last version read may continue in the next row, so only the one before it is known to be complete.
-    if (more) return { delta, next: { walk: "log", complete: Math.max(complete, versionOf(last) - 1), seq: last } };
+    if (more) return { delta, next: { floor, walk: "log", complete: Math.max(complete, versionOf(last) - 1), seq: last } };
     const version = this.head();
     const horizon = this.horizonOf(version);
     return { delta: { ...delta, ...(horizon && { horizon }) }, version };
@@ -236,23 +252,37 @@ export class VersionLog {
     for (const { ino, idx, data } of pages) this.sql.exec("INSERT OR REPLACE INTO page VALUES (?, ?, ?)", pageKey(ino, idx), version, data);
   }
 
+  epoch() {
+    return Number(this.meta("epoch") ?? 0);
+  }
+
+  private floor() {
+    return Number(this.meta("floor") ?? 0);
+  }
+
   private folded() {
     return Number(this.meta("folded") ?? 0);
   }
 
+  /** When the newest version was committed, unless it was folded already. */
+  headTime() {
+    return this.firstPart(this.head())?.at;
+  }
+
   /** For the head only. Not the merged delta's: this part may hold no commit, or only the tail of one. */
   private horizonOf(head: number) {
-    const [row] = this.sql.exec("SELECT payload FROM log WHERE seq = ?", firstSeq(head));
-    return row ? decodeDelta(asBytes(row.payload)).horizon : this.foldedHorizon();
+    const part = this.firstPart(head);
+    return part ? part.horizon : this.foldedHorizon();
+  }
+
+  private firstPart(version: number) {
+    const [row] = this.sql.exec("SELECT payload FROM log WHERE seq = ?", firstSeq(version));
+    return row && decodeDelta(asBytes(row.payload));
   }
 
   private foldedHorizon(): Horizon | undefined {
     const text = this.meta("horizon");
     return text ? JSON.parse(text) : undefined;
-  }
-
-  private epoch() {
-    return Number(this.meta("epoch") ?? 0);
   }
 
   private meta(key: string) {

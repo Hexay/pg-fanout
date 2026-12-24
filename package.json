@@ -39,6 +39,7 @@
     "dev": "wrangler dev --port 8799 --var API_TOKEN:dev",
     "torture": "tsx test/torture.ts",
     "on-demand": "tsx test/on-demand.ts",
+    "restore": "tsx test/restore.ts",
     "latency": "tsx test/latency.ts",
     "deployed": "tsx test/deployed.ts",
     "build": "node tools/build-package.mjs",

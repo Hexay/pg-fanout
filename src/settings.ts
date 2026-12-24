@@ -1,5 +1,8 @@
 export const MB = 1024 * 1024;
 
+/** The writer that `connect()` uses, and that keeps the note about a restore. */
+export const MAIN_WRITER = "w";
+
 /** Bounds reader recovery: a reader replays at most this much WAL when it boots. */
 export const CHECKPOINT_AFTER_WAL_BYTES = 1 * MB;
 

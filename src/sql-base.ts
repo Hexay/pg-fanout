@@ -54,6 +54,16 @@ export class SqlBase implements PageBase {
     if (this.recent.pageCount() >= SPILL_PAGES) this.spill(version);
   }
 
+  /** Back to version 0. Dropping tables is billed far below deleting their rows. */
+  clear() {
+    this.recent.clear();
+    this.current = 0;
+    this.sql.transaction(() => {
+      for (const table of ["page", "node", "meta"]) this.sql.exec(`DROP TABLE ${table}`);
+      for (const statement of SCHEMA) this.sql.exec(statement);
+    });
+  }
+
   private spill(version?: number) {
     const { nodes, cuts, pages } = this.recent.toDelta();
     this.sql.transaction(() => {

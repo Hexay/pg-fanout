@@ -35,9 +35,10 @@ export function seededLog() {
 }
 
 /** `between` runs after each part but the last. */
-export function pullInto(base: SqlBase, log: VersionLog, between = () => {}) {
+export function pullInto(base: SqlBase, log: Pick<VersionLog, "pull">, between = () => {}) {
   for (let cursor: PullCursor | undefined; ; between()) {
-    const { delta, next, version } = log.pull(base.version(), cursor);
+    const { delta, next, version, restart } = log.pull(base.version(), cursor);
+    if (restart) base.clear();
     base.apply(delta, version);
     if (!next) return delta.horizon;
     cursor = next;

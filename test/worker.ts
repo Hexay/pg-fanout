@@ -2,7 +2,7 @@ import type { PgErrorFields } from "../src/protocol";
 import type { CrashPoint } from "../src/writer";
 
 export { Reader } from "../src/reader";
-export { PageStore } from "../src/store";
+export { PageStore } from "./local-store";
 export { Writer } from "../src/writer";
 
 function orThrow<T extends { error?: PgErrorFields }>(reply: T) {
@@ -24,16 +24,23 @@ function authorized(request: Request, env: Env) {
  * POST /:db/r:n   SQL body, ?atLeast=V      -> { rows, version, refreshed, instance, rowsWritten }
  * POST /:db/d:n   the same, but gets table pages when a query needs them; adds { fetchedPages }
  * POST /:db/{w,r,d}:n/crash  ?at=<CrashPoint> -> kills that object
+ * GET  /:db/bookmark                        -> a bookmark
+ * POST /:db/w/restore  bookmark, or ms since 1970 -> { version, undo }
  * GET  /:db/stats                           -> { head, folded, foldedPages, logBytes, bytes, rowsWritten }
  */
 async function route(request: Request, env: Env): Promise<unknown> {
   const url = new URL(request.url);
   const [database, target = "", action] = url.pathname.slice(1).split("/");
   if (target === "stats") return env.PG_STORE.getByName(database!).stats();
+  if (target === "bookmark") return env.PG_STORE.getByName(database!).bookmark();
   const name = `${database}/${target}`;
   const at = (url.searchParams.get("at") ?? undefined) as CrashPoint | undefined;
   if (target.startsWith("w")) {
     const writer = env.PG_WRITER.getByName(name);
+    if (action === "restore") {
+      const to = await request.text();
+      return writer.restore(/^\d+$/.test(to) ? new Date(Number(to)) : to);
+    }
     return action === "crash" ? writer.crash(at) : orThrow(await writer.write({ sql: await request.text() }));
   }
   if (/^[rd]/.test(target)) {

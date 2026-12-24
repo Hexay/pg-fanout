@@ -2,6 +2,8 @@ import type { PGlite } from "@electric-sql/pglite";
 import { splitDelta } from "./delta";
 import { flushPages } from "./follow";
 import { Replica, type Vitals } from "./replica";
+import { type RecoveryPoint, RecoveryPoints } from "./recovery-points";
+import type { RestoreNote, RestorePoint } from "./restore";
 import { CHECKPOINT_AFTER_WAL_BYTES, LARGEST_COMMIT_PAGES, PAGES_PER_CALL } from "./settings";
 import type { PgErrorFields, Rows, Statement } from "./protocol";
 import { pgErrorFields, runStatement } from "./statement";
@@ -17,11 +19,13 @@ export interface WriteReply extends Vitals {
 }
 
 const WAL_SINCE_CHECKPOINT = "select pg_wal_lsn_diff(pg_current_wal_lsn(), redo_lsn)::float8 as bytes from pg_control_checkpoint()";
+const RESTORE_NOTE = "restore";
 const UNFINISHED: PgErrorFields = { message: "a write must end its own transaction; use transaction() to keep one open", code: "25001" };
 
 export class Writer extends Replica {
   private epoch = 0;
   private crashAt?: CrashPoint;
+  private recoveryPoints = new RecoveryPoints(this.sql);
 
   write(statement: Statement): Promise<WriteReply> {
     return this.exclusive(async () => {
@@ -54,6 +58,40 @@ export class Writer extends Replica {
     });
   }
 
+  /**
+   * Takes the whole database back to an earlier moment. Later commits are lost, unless `undo` is restored in turn.
+   * Restoring to a time may reach a slightly older state, which existed at `at`.
+   */
+  restore(to: RestorePoint) {
+    return this.exclusive(async () => {
+      const id = crypto.randomUUID();
+      const present: RecoveryPoint = await this.store.recoveryPoint();
+      const target = typeof to === "string" ? { bookmark: to } : this.findPoint(to.getTime(), present);
+      this.pg = undefined;
+      const failure = await this.store.restore(id, target.bookmark).then(() => "the store did not restart", String);
+      const note = await this.restoreNote();
+      if (note?.id !== id || !note.undo) throw new Error(`could not restore: ${failure}`);
+      this.recoveryPoints.add({ ...present, bookmark: note.undo });
+      await this.takeOver();
+      return { version: this.base.version(), undo: note.undo, at: "at" in target ? target.at : undefined };
+    });
+  }
+
+  private findPoint(time: number, present: RecoveryPoint) {
+    if (time >= present.since) throw new Error("nothing was committed since then");
+    const point = this.recoveryPoints.find(time);
+    if (!point) throw new Error("there is no recovery point that old");
+    return { bookmark: point.bookmark, at: Math.min(time, point.until) };
+  }
+
+  restoreNote() {
+    return this.ctx.storage.get<RestoreNote>(RESTORE_NOTE);
+  }
+
+  keepRestoreNote(note: RestoreNote) {
+    return this.ctx.storage.put(RESTORE_NOTE, note);
+  }
+
   /** Test hook. Without a point the object dies now, wherever its current write happens to be. */
   crash(point?: CrashPoint) {
     if (!point) this.ctx.abort("crash: now");
@@ -77,7 +115,7 @@ export class Writer extends Replica {
     if (!this.fs!.hasChanges()) return { version: this.base.version(), publishedPages: 0 };
     await this.checkpointIfDue(pg);
     const horizon = flushPages(pg);
-    const delta = { ...this.fs!.takeDelta(), horizon };
+    const delta = { ...this.fs!.takeDelta(), horizon, at: Date.now() };
     this.maybeCrash("before-publish");
     let version: number;
     try {
@@ -87,10 +125,12 @@ export class Writer extends Replica {
       const parts = splitDelta(delta, PAGES_PER_CALL);
       const last = parts.pop()!;
       for (const part of parts) await this.store.stage(this.epoch, this.base.version(), part);
-      const publishing = this.store.publish(this.epoch, this.base.version(), last);
+      const publishing = this.store.publish(this.epoch, this.base.version(), last, this.recoveryPoints.isDue(delta.at));
       if (this.crashAt === "during-publish") await Promise.race([publishing, scheduler.wait(Math.random() * 3)]);
       this.maybeCrash("during-publish");
-      version = await publishing;
+      const published = await publishing;
+      version = published.version;
+      if (published.before) this.recoveryPoints.add(published.before);
     } catch (error) {
       // This Postgres is now ahead of the store, or was replaced. Only a restart from the store is safe.
       this.ctx.abort(`publish failed: ${error}`);

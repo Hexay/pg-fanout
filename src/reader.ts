@@ -98,7 +98,11 @@ export class Reader extends Replica {
   }
 
   private async start() {
-    const horizon = await this.pull();
+    const { horizon } = await this.pull();
+    await this.bootAt(horizon);
+  }
+
+  private async bootAt(horizon?: Horizon) {
     const pg = await this.boot();
     this.show(horizon ?? flushPages(pg));
   }
@@ -119,7 +123,7 @@ export class Reader extends Replica {
     const part = await this.fetchPart();
     if (part.version === this.base.version()) return;
     await this.exclusive(async () => {
-      if (!part.next) {
+      if (!part.next && !part.restart) {
         this.base.apply(part.delta, part.version, part.lossy);
         this.show(part.delta.horizon);
         return;
@@ -127,7 +131,8 @@ export class Reader extends Replica {
       // If this pull fails halfway, the files match no snapshot, so this Postgres must already be gone.
       const pg = this.pg;
       this.pg = undefined;
-      const horizon = await this.pull();
+      const { horizon, restarted } = await this.pull();
+      if (restarted) return this.bootAt(horizon);
       this.pg = pg;
       this.show(horizon);
     });

@@ -21,6 +21,8 @@ export interface Vitals {
 export interface LocalBase extends PageBase {
   version(): number;
   apply(delta: Delta, version?: number, lossy?: boolean): void;
+  /** Forgets everything, as if new. */
+  clear(): void;
 }
 
 /** What writers and readers share: a local page cache at one version, and a Postgres booted on it. */
@@ -73,12 +75,20 @@ export abstract class Replica extends DurableObject<PgBindings> {
     return part;
   }
 
-  /** Brings the base to the store's newest version. Safe to interrupt, see SqlBase.apply. */
+  /**
+   * Brings the base to the store's newest version. Safe to interrupt, see SqlBase.apply.
+   * `restarted`: the database was restored meanwhile, so a Postgres that ran on the old files must not go on.
+   */
   protected async pull() {
+    let restarted = false;
     for (let cursor: PullCursor | undefined; ; ) {
       const part = await this.fetchPart(cursor);
+      if (part.restart) {
+        this.base.clear();
+        restarted = true;
+      }
       this.base.apply(part.delta, part.version, part.lossy);
-      if (!part.next) return part.delta.horizon;
+      if (!part.next) return { horizon: part.delta.horizon, restarted };
       cursor = part.next;
     }
   }

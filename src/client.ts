@@ -1,5 +1,7 @@
 import type { PgBindings } from "./bindings.ts";
 import type { PgErrorFields, Statement } from "./protocol.ts";
+import type { RestorePoint } from "./restore.ts";
+import { MAIN_WRITER } from "./settings.ts";
 
 export interface ConnectOptions {
   /** How many readers share the load. Each is its own Postgres. Default 1. */
@@ -65,6 +67,10 @@ interface RemoteTransaction extends Disposable {
 interface RemoteWriter {
   write(statement: Statement): Promise<Reply>;
   begin(): Promise<RemoteTransaction>;
+  restore(to: RestorePoint): Promise<{ version: number; undo: string; at?: number }>;
+}
+interface RemoteStore {
+  bookmark(): Promise<string>;
 }
 interface RemoteReader {
   read(statement: Statement, freshness: { atLeast: number; maxStaleMs: number }): Promise<Reply>;
@@ -135,6 +141,23 @@ export class Database implements Queryable {
     return result;
   }
 
+  /** Marks this moment, for `restore`. Cheap enough to do before every migration. */
+  bookmark(): Promise<string> {
+    return (this.bindings.PG_STORE.getByName(this.name) as RemoteStore).bookmark();
+  }
+
+  /**
+   * Takes the whole database back to a time in the past 30 days, or to a bookmark. Everything committed since is
+   * lost, unless the returned `undo` bookmark is restored in turn. Only works when deployed, not in `wrangler dev`.
+   * A bookmark is exact. While writes follow each other closely, a time is only good to about 10 seconds: you get a
+   * state no newer than you asked for, and `at` tells which.
+   */
+  async restore(to: RestorePoint): Promise<{ undo: string; at?: Date }> {
+    const { version, undo, at } = await this.writer().restore(to);
+    this.see(version);
+    return { undo, ...(at !== undefined && { at: new Date(at) }) };
+  }
+
   private async write<T>(statement: Statement): Promise<QueryResult<T>> {
     const reply = await this.writer().write(statement);
     this.see(reply.version);
@@ -158,7 +181,7 @@ export class Database implements Queryable {
   }
 
   private writer(): RemoteWriter {
-    return this.bindings.PG_WRITER.getByName(`${this.name}/w`) as RemoteWriter;
+    return this.bindings.PG_WRITER.getByName(`${this.name}/${MAIN_WRITER}`) as RemoteWriter;
   }
 
   private reader(): RemoteReader {

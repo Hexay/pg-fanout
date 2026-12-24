@@ -68,6 +68,11 @@ export class OnDemandBase implements PageBase {
     this.catalogs.apply({ ...delta, pages: delta.pages.filter(({ ino }) => !this.tables.has(ino)) }, version);
   }
 
+  clear() {
+    this.catalogs.clear();
+    for (const held of [this.tables, this.inoOf, this.cache]) held.clear();
+  }
+
   /** Called by Postgres, paused in the middle of a read. 0 means it can try that read again. */
   fetchMissing = async (): Promise<number> => {
     const { ino, idx } = this.wanted!;

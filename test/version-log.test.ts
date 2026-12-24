@@ -4,6 +4,7 @@ import { type Delta, type Horizon, splitDelta } from "../src/delta.ts";
 import { SqlBase } from "../src/sql-base.ts";
 import { VersionLog } from "../src/version-log.ts";
 import { memorySql, pullInto } from "./local.ts";
+import { rememberAll } from "./rewind.ts";
 
 // No Postgres here: random commits, folds and pulls, checked against a plain in-memory model.
 const FILES = 12;
@@ -42,6 +43,12 @@ class Model {
     return delta;
   }
 
+  /** Returns a function that takes this model back to how it is now. */
+  remember() {
+    const { pages, nodes, horizon } = structuredClone({ pages: this.pages, nodes: this.nodes, horizon: this.horizon });
+    return () => Object.assign(this, structuredClone({ pages, nodes, horizon }));
+  }
+
   check(base: SqlBase, context: string) {
     for (let ino = 1; ino <= FILES; ino++) {
       for (let idx = 0; idx < PAGES; idx++) {
@@ -68,28 +75,42 @@ class Model {
   }
 }
 
-test("pulls agree with the model while commits and folds happen between their parts", () => {
+test("pulls agree with the model while commits, folds and restores happen between their parts", () => {
   let interrupted = 0;
   let oldPages = 0;
+  let restores = 0;
   for (let seed = 1; seed <= RUNS; seed++) {
     const random = randomFrom(seed);
     const model = new Model();
-    const log = new VersionLog(memorySql());
+    const sql = memorySql();
+    let log = new VersionLog(sql);
+    let floor = 0;
+    const moments: (() => void)[] = [];
+    const restore = () => {
+      const [lost, epoch] = [log.head(), log.epoch()];
+      moments[random(moments.length)]!();
+      log = new VersionLog(sql);
+      log.resumeAs(lost + 1, epoch + 1, 0);
+      floor = lost + 1;
+      snapshots.set(floor, new Map(model.pages));
+      restores++;
+    };
+    const latest: Pick<VersionLog, "pull"> = { pull: (...args) => log.pull(...args) };
     const storages = [memorySql(), memorySql(), memorySql()];
     const readers = storages.map((sql) => new SqlBase(sql));
     const snapshots = new Map<number, Map<string, number>>();
     const commit = () => {
       const parts = splitDelta(model.randomDelta(random), random(3) ? 1000 : 40);
       const last = parts.pop()!;
-      for (const part of parts) log.stage(0, log.head(), part);
-      const version = log.publish(0, log.head(), last);
+      for (const part of parts) log.stage(log.epoch(), log.head(), part);
+      const version = log.publish(log.epoch(), log.head(), last);
       snapshots.set(version, new Map(model.pages));
     };
     const checkOldPages = () => {
       const version = Math.max(1, log.head() - random(12));
       const [ino, from, count] = [1 + random(FILES), random(PAGES), 1 + random(PAGES)];
       const pages = log.readPages(version, ino, from, count);
-      assert.equal(pages === undefined, version < log.stats().folded);
+      assert.equal(pages === undefined, version < Math.max(floor, log.stats().folded));
       pages?.forEach((data, i) => {
         const value = data ? new Uint32Array(data.slice().buffer)[0] : undefined;
         assert.equal(value, snapshots.get(version)!.get(`${ino}/${from + i}`), `page ${ino}/${from + i} at ${version}, seed ${seed}`);
@@ -100,29 +121,40 @@ test("pulls agree with the model while commits and folds happen between their pa
       interrupted++;
       if (random(2)) commit();
       if (random(2)) log.fold({ keep: random(3) * 20_000 });
+      if (random(6) === 0) restore();
     };
     for (let round = 0; round < ROUNDS; round++) {
       commit();
       if (random(8) === 0) log.fold({ keep: random(3) * 20_000 });
+      if (round % 15 === 0) {
+        const [tables, state] = [rememberAll(sql), model.remember()];
+        moments.push(() => {
+          tables(sql);
+          state();
+        });
+      }
+      if (random(25) === 0) restore();
       checkOldPages();
       const who = random(12);
       if (who >= readers.length) continue;
       // Sometimes a reader restarts, keeping only what it had saved, or dies in the middle of a pull.
       if (random(3) === 0) readers[who] = new SqlBase(storages[who]!);
       if (random(4) === 0) {
-        const { delta, version } = log.pull(readers[who]!.version());
+        const { delta, version, restart } = log.pull(readers[who]!.version());
+        if (restart) readers[who]!.clear();
         readers[who]!.apply(delta, version);
         readers[who] = new SqlBase(storages[who]!);
         disturb();
       }
-      const horizon = pullInto(readers[who]!, log, disturb);
+      const horizon = pullInto(readers[who]!, latest, disturb);
       assert.deepEqual(horizon, model.horizon, `horizon, seed ${seed}, round ${round}`);
-      assert.deepEqual(pullInto(readers[who]!, log), model.horizon, `horizon when already up to date, seed ${seed}, round ${round}`);
+      assert.deepEqual(pullInto(readers[who]!, latest), model.horizon, `horizon when already up to date, seed ${seed}, round ${round}`);
       assert.equal(readers[who]!.version(), log.head());
       model.check(readers[who]!, `seed ${seed}, round ${round}, reader ${who}`);
     }
   }
   assert.ok(oldPages > 10_000, `only ${oldPages} old pages checked`);
+  assert.ok(restores > 50, `only ${restores} restores`);
   assert.ok(interrupted > 100, `only ${interrupted} disturbances: the test is not testing much`);
 });
 

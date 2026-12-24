@@ -34,6 +34,8 @@ export interface Delta {
   pages: PageChange[];
   /** Absent for the empty cluster. */
   horizon?: Horizon;
+  /** When it was committed. */
+  at?: number;
 }
 
 const HEADER_LENGTH_BYTES = 4;
