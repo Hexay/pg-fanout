@@ -12,7 +12,8 @@ const BUSY_QUERY = "select count(*)::int as n, sum(hashtext(md5(g::text)))::text
 
 const ON_DEMAND_QUERIES = [
   ["one row by key", "select id, length(v) as n from t where id = 15000"],
-  ["20 scattered rows", "select count(*)::int as n, sum(hashtext(v))::text as h from t where id = any (select g * 911 from generate_series(1, 20) g)"],
+  ["20 rows by a list of keys", `select count(*)::int as n, sum(hashtext(v))::text as h from t where id = any ('{${Array.from({ length: 20 }, (_, i) => 500 + i * 911)}}')`],
+  ["20 rows by a join", "select count(*)::int as n, sum(hashtext(v))::text as h from t where id = any (select g * 911 from generate_series(1, 20) g)"],
   ["inside an exception handler", "do $$ begin perform count(*) from t where id between 5000 and 5200 and v <> ''; raise exception 'x'; exception when others then null; end $$; select max(id) as top from t"],
   ["whole table", "select count(*)::int as n, sum(hashtext(v))::text as h from t"],
 ] as const;
@@ -81,13 +82,14 @@ async function onDemand() {
   const { version } = (await ask("w1", "select 1")).body;
   const boot = await ask(`d1?atLeast=${version}`, "select 1");
   console.log(`on demand: first boot ${Math.round(boot.ms)} ms, ${boot.body.rowsWritten} rows written`);
-  let fetched = boot.body.fetchedPages;
   for (const [name, sql] of ON_DEMAND_QUERIES) {
     const expected = (await ask("w1", sql)).body.rows;
+    // Empties its memory, so that every query starts without table pages.
+    await watched.post(`${db}x/d1/crash`);
+    const before = (await ask("d1", "select 1")).body;
     const [cold, warm] = [await ask("d1", sql), await ask("d1", sql)];
     if (JSON.stringify(cold.body.rows) !== JSON.stringify(expected)) throw new Error(`on demand, ${name}: ${JSON.stringify(cold.body.rows)} instead of ${JSON.stringify(expected)}`);
-    console.log(`on demand: ${name}: ${cold.body.fetchedPages - fetched} pages, ${Math.round(cold.ms)} ms; again ${Math.round(warm.ms)} ms`);
-    fetched = warm.body.fetchedPages;
+    console.log(`on demand: ${name}: ${cold.body.fetchedPages - before.fetchedPages} pages in ${cold.body.fetchTrips - before.fetchTrips} trips, ${Math.round(cold.ms)} ms; again ${Math.round(warm.ms)} ms`);
   }
   await watched.request("GET", `${db}x/stats`);
   const started = performance.now();

@@ -5,7 +5,8 @@
 `npm run torture` runs five scenarios at once under load, for 35 seconds each; set `SECONDS` to change that, or
 `ONLY` to run one of them. It fails
 on lost writes, wrong reads, and any read error not caused by a deliberate kill. The `sabotaged-control` scenario
-drops pages on purpose, and passes only if the checks notice. Do not edit files meanwhile: the servers would reload.
+drops pages on purpose, and passes only if the checks notice. Do not edit files or run `npm run test:package` during
+this or any other test: the servers would reload.
 
 GitHub runs every test on each push, and an hour of the torture test each night.
 

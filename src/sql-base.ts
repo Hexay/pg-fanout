@@ -20,6 +20,8 @@ export class SqlBase implements PageBase {
   private sql: Sql;
   private recent = new Overlay();
   private current: number;
+  /** Part of a pull was saved, but not yet the version it leads to. Without that, a restart would pull it all again. */
+  private halfSaved = false;
 
   constructor(sql: Sql) {
     this.sql = sql;
@@ -53,13 +55,14 @@ export class SqlBase implements PageBase {
     const spills = delta.pages.length >= SPILL_PAGES;
     this.recent.apply(spills ? delta : { ...delta, pages: delta.pages.map((page) => ({ ...page, data: ownPage(page.data) })) });
     if (version !== undefined) this.current = version;
-    if (this.recent.pageCount() >= SPILL_PAGES) this.spill(version);
+    if (this.recent.pageCount() >= SPILL_PAGES || (this.halfSaved && version !== undefined)) this.spill(version);
   }
 
   /** Back to version 0. Dropping tables is billed far below deleting their rows. */
   clear() {
     this.recent.clear();
     this.current = 0;
+    this.halfSaved = false;
     this.sql.transaction(() => {
       for (const table of ["page", "node", "meta"]) this.sql.exec(`DROP TABLE ${table}`);
       for (const statement of SCHEMA) this.sql.exec(statement);
@@ -78,5 +81,6 @@ export class SqlBase implements PageBase {
       if (version !== undefined) this.sql.exec("INSERT OR REPLACE INTO meta VALUES ('version', ?)", version);
     });
     this.recent.clear();
+    this.halfSaved = version === undefined;
   }
 }

@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { type Delta, type Horizon, splitDelta } from "../src/delta.ts";
 import { SqlBase } from "../src/sql-base.ts";
 import { VersionLog } from "../src/version-log.ts";
-import { memorySql, pullInto } from "./local.ts";
+import { memorySql, pullInto, seededLog } from "./local.ts";
 import { rememberAll } from "./rewind.ts";
 
 // No Postgres here: random commits, folds and pulls, checked against a plain in-memory model.
@@ -180,4 +180,14 @@ test("a commit abandoned halfway leaves nothing behind", () => {
   assert.throws(() => log.publish(first, 0, part(1, 1)), /fenced off/);
   log.publish(second, 0, part(1, 2));
   assert.deepEqual(log.readPages(1, [{ ino: 1, from: 0, count: 2 }])![0]!.map((page) => page?.[0]), [undefined, 2]);
+});
+
+test("a restarted reader does not write its whole copy again", () => {
+  const log = seededLog();
+  const sql = memorySql();
+  const first = new SqlBase(sql);
+  pullInto(first, log);
+  const restarted = new SqlBase(sql);
+  assert.equal(restarted.version(), first.version());
+  assert.deepEqual(new Map(restarted.nodes()), new Map(first.nodes()));
 });
