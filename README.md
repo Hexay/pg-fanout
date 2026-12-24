@@ -88,13 +88,15 @@ See [docs/design.md](docs/design.md) for details.
 
 ## Performance
 
-Measured on Cloudflare's Free plan on 2026-12-23, just before the npm package was added. One run, network time included.
+Version 0.1.1, measured on Cloudflare's Free plan on 2026-12-24. One run, network time included.
 
 | Measurement | Result |
 |---|---|
-| Write, median | 59 ms |
-| Refresh a reader and query it, median / p95 | 72 / 96 ms |
-| Queries per second with 1 / 2 / 3 readers | 35 / 69 / 101 |
+| Write, median | 58 ms |
+| Refresh a reader and query it, median / p95 | 70 / 91 ms |
+| Queries per second with 1 / 2 / 3 readers | 33 / 65 / 91 |
+| On-demand reader, one row by key, first time / again | 235 / 21 ms |
+| On-demand reader, 20 scattered rows, first time / again | 1,466 / 25 ms |
 
 That run made 307 checked reads and 304 writes, with four forced writer crashes. No write was lost and no read was
 wrong.
@@ -104,7 +106,7 @@ wrong.
 - One writer at a time, and an open transaction blocks other writes.
 - The whole database must fit in one Durable Object, which holds up to 10 GB.
 - One commit can change at most about 60 MB of pages. Load large amounts of data in batches.
-- `storage: "on-demand"`, where readers fetch pages as needed, has only been tested locally.
+- `storage: "on-demand"`, where readers fetch pages as needed, is new. The first query to touch a page is slow.
 - Session settings (`SET ...`) are shared by everyone using the same reader or writer.
 - Postgres extensions are not included.
 - `ALTER ROLE ... SET` and similar settings reach a reader only when it restarts.
