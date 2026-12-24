@@ -15,6 +15,10 @@ export async function runStatement(pg: PGlite, { sql, params, raw }: Statement):
   return (await pg.query(sql, params, raw ? RAW : undefined)).rows as Rows;
 }
 
+/** Postgres stopped in the middle of something, so its memory cannot be trusted and it must be started again. */
+export const isCrash = (error: unknown) =>
+  error instanceof WebAssembly.RuntimeError || error instanceof RangeError || (error instanceof Error && error.name === "PostgresCrash");
+
 /** `undefined` for anything but an error Postgres itself reported. */
 export function pgErrorFields(error: unknown): PgErrorFields | undefined {
   if (!(error instanceof Error) || !("code" in error) || !("severity" in error)) return undefined;

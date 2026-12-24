@@ -1,6 +1,6 @@
 // Packs PGlite, rebuilt around the engine in engine/custom, into the npm package in vendor/ that this repo installs.
 // Its JavaScript must be rebuilt too: the Emscripten glue is inlined there and hard-codes addresses from its own wasm.
-// Usage: node tools/pack-engine.mjs <pglite checkout at tag @electric-sql/pglite@0.5.10>, then npm install
+// Usage: node tools/pack-engine.mjs <pglite checkout at tag @electric-sql/pglite@0.5.10> <pgvector checkout>, then npm install
 import { execFileSync } from "node:child_process";
 import { copyFileSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
@@ -10,16 +10,19 @@ import { build } from "esbuild";
 const VERSION = "0.5.10";
 const MEMORY_FLOOR_PAGES = 512;
 const NOTICE = `This is a modified build of PGlite ${VERSION} (https://github.com/electric-sql/pglite), Apache License 2.0, see LICENSE.
-It contains PostgreSQL, under the PostgreSQL License, see POSTGRES-LICENSE.
+It contains PostgreSQL and pgvector (https://github.com/pgvector/pgvector), both under the PostgreSQL License, see
+POSTGRES-LICENSE and PGVECTOR-LICENSE.
 
 Changes: the sources are patched with patches/postgres-pglite.patch and patches/pglite.patch from
 https://github.com/Hexay/pg-fanout, C error handling stays inside WebAssembly instead of passing through JavaScript, the
-minimum memory is lowered to 32 MB, the JavaScript is rebundled around it, and extensions and CommonJS are left out.
+minimum memory is lowered to 32 MB, the JavaScript is rebundled around it, pgvector is
+built in, and other extensions and CommonJS are left out.
 It is not published, endorsed or supported by the PGlite authors.
 `;
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const checkout = resolve(process.argv[2]);
+const pgvector = resolve(process.argv[3]);
 const packages = join(checkout, "packages");
 const source = join(packages, "pglite");
 const custom = join(root, "engine/custom");
@@ -75,12 +78,13 @@ try {
   const wasm = [join(custom, "pglite.wasm"), join(out, "dist/pglite.wasm")];
   execFileSync("python3", [join(root, "tools/patch-memory.py"), ...wasm, String(MEMORY_FLOOR_PAGES)], { stdio: "inherit" });
   for (const name of ["LICENSE", "POSTGRES-LICENSE"]) copyFileSync(join(checkout, name), join(out, name));
+  copyFileSync(join(pgvector, "LICENSE"), join(out, "PGVECTOR-LICENSE"));
   writeFileSync(join(out, "NOTICE"), NOTICE);
 
   const entry = (name) => ({ types: `./dist/${name}.d.ts`, default: `./dist/${name}.js` });
   const manifest = {
     name: "@electric-sql/pglite",
-    version: `${VERSION}+fanout.1`,
+    version: `${VERSION}+fanout.2`,
     private: true,
     description: "Modified PGlite for pg-fanout, see NOTICE",
     license: "Apache-2.0",

@@ -55,7 +55,7 @@ const tsc = ["--declaration", "--emitDeclarationOnly", "--noEmit", "false", "--r
 execFileSync("npx", ["tsc", "-p", "tsconfig.package.json", ...tsc, "--outDir", dist], { cwd: root, stdio: "inherit" });
 writeFileSync(join(dist, "index.d.ts"), INDEX_TYPES);
 
-for (const [from, to] of [["NOTICE", "NOTICE.pglite"], ["LICENSE", "LICENSE.pglite"], ["POSTGRES-LICENSE", "LICENSE.postgres"]]) {
+for (const [from, to] of [["NOTICE", "NOTICE.pglite"], ["LICENSE", "LICENSE.pglite"], ["POSTGRES-LICENSE", "LICENSE.postgres"], ["PGVECTOR-LICENSE", "LICENSE.pgvector"]]) {
   copyFileSync(join(pglite, from), join(dist, to));
 }
 appendFileSync(join(dist, "NOTICE.pglite"), "\nThis package also contains pg_dump from @electric-sql/pglite-tools 0.4.10, by the same authors and under the same\nlicenses. Its JavaScript wrapper was replaced.\n");

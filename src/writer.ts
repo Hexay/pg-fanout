@@ -53,7 +53,9 @@ export class Writer extends Replica {
       this.exclusive(async () => {
         const pg = this.pg ?? (await this.takeOver());
         await pg.exec("begin");
-        await new Promise<void>((ended) => resolve(new Transaction(pg, () => this.publish(pg), ended)));
+        await new Promise<void>((ended, failed) => {
+          resolve(new Transaction(pg, () => this.publish(pg), (error) => (error ? failed(error) : ended())));
+        });
       }).catch(reject);
     });
   }

@@ -3,6 +3,8 @@ import { Bank } from "./bank.ts";
 import { Server } from "./server.ts";
 
 const SECONDS = Number(process.env.SECONDS ?? 35);
+/** Runs just this scenario. */
+const ONLY = process.env.ONLY;
 /** `d1` fetches table pages on demand. */
 const READERS = ["r1", "r2", "d1"];
 const PORTS = { objects: 8811, process: 8812 };
@@ -25,6 +27,7 @@ interface Scenario {
 }
 
 async function run({ name, server, writers = ["w1"], chaos, expectViolations = false }: Scenario) {
+  if (ONLY && ONLY !== name) return true;
   const bank = new Bank(server, name);
   await bank.setup();
   const until = Date.now() + SECONDS * 1000;

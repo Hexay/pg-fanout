@@ -6,6 +6,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 
 const ROOT = new URL("..", import.meta.url).pathname;
 const START_TIMEOUT_MS = 40_000;
+const OUTPUT_KEPT = 4000;
 
 export interface Reply {
   ok: boolean;
@@ -52,6 +53,7 @@ export class Server extends Api {
   private port: number;
   private dir = mkdtempSync(join(tmpdir(), "pg-fanout-"));
   private child?: ChildProcess;
+  private output = "";
 
   constructor(port: number) {
     super(`http://127.0.0.1:${port}`, LOCAL_TOKEN);
@@ -68,12 +70,14 @@ export class Server extends Api {
   async start() {
     const args = ["dev", "--port", String(this.port), "--inspector-port", String(this.port + 1000), "--persist-to", this.dir, "--var", `API_TOKEN:${LOCAL_TOKEN}`];
     this.child = spawn(join(ROOT, "node_modules/.bin/wrangler"), [...args, "--show-interactive-dev-session=false"], {
-      cwd: ROOT, detached: true, stdio: "ignore", env: { ...process.env, WRANGLER_HIDE_BANNER: "true" },
+      cwd: ROOT, detached: true, stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, WRANGLER_HIDE_BANNER: "true" },
     });
+    this.output = "";
+    for (const stream of [this.child.stdout!, this.child.stderr!]) stream.on("data", (text) => (this.output = (this.output + text).slice(-OUTPUT_KEPT)));
     for (const deadline = Date.now() + START_TIMEOUT_MS; Date.now() < deadline; await sleep(100)) {
       if ((await this.request("GET", "probe/stats")).ok) return;
     }
-    throw new Error("wrangler dev did not start");
+    throw new Error(`wrangler dev did not start:\n${this.output}`);
   }
 
   /** SIGKILL to wrangler and workerd together: nothing gets to flush. */

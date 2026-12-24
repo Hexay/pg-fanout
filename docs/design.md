@@ -42,6 +42,13 @@ row writes.
 
 A starting writer takes a new epoch from the store, which then rejects publishes from any older epoch.
 
+## Crashes
+
+Postgres can crash inside WebAssembly, for example when a pattern or a JSON value is nested thousands of levels deep.
+PGlite hides that and carries on with damaged memory, which can report a failed write as a success. The modified
+version raises an error instead. The object then discards that Postgres, and the next request starts a new one from the
+stored pages.
+
 ## Restoring
 
 Cloudflare can rewind a Durable Object's storage to a bookmark. `restore()` rewinds the store, and with it the store's

@@ -37,6 +37,35 @@ async function copied(env: PgBindings, db: ReturnType<typeof connect>) {
   return (await copy.query("select (select count(*)::int from people) as people, (select count(*)::int from pets) as pets, string_agg(name, ',' order by id) as names, (select joined from people where id = 1) as joined from people")).rows;
 }
 
+async function nearest(env: PgBindings) {
+  const db = connect(env, "vectors");
+  await db.exec(`create extension vector; create table item (id int, spot vector(3)); create index on item using hnsw (spot vector_l2_ops);
+    insert into item values (1, '[1,2,3]'), (2, '[1,1,1]'), (3, '[9,9,9]')`);
+  return (await connect(env, "vectors", { storage: "on-demand", atLeast: db.version }).query("select id from item order by spot <-> $1 limit 2", ["[1,1,2]"])).rows;
+}
+
+/** Runs out of stack inside Postgres. Each part of the database must report it, and work again right after. */
+async function crashes(env: PgBindings): Promise<Check[]> {
+  const db = connect(env, "crashes");
+  await db.exec("create table t (n int); insert into t values (1)");
+  const crash = `select 'a' ~ '${"(".repeat(20_000)}a${")".repeat(20_000)}'`;
+  const failed = (promise: Promise<unknown>) => promise.then(() => "no error", (error) => (/Postgres crashed/.test(error.message) ? "crashed" : String(error)));
+  const count = async (from: Pick<typeof db, "query">) => (await from.query("select count(*)::int as n from t")).rows;
+  const fromTransaction = await failed(db.transaction(async (tx) => {
+    await tx.query("insert into t values (2)");
+    await tx.query(crash);
+  }));
+  const afterTransaction = (await db.query("insert into t values (3) returning n")).rows;
+  const fromWrite = await failed(db.exec(`insert into t values (4); ${crash}`));
+  const onDemand = connect(env, "crashes", { storage: "on-demand" });
+  return [
+    ["a crash in a transaction", [fromTransaction, afterTransaction], ["crashed", [{ n: 3 }]]],
+    ["a crash in a write", [fromWrite, await count(db)], ["crashed", [{ n: 2 }]]],
+    ["a crash in a read", [await failed(db.query(crash)), await count(db)], ["crashed", [{ n: 2 }]]],
+    ["a crash in an on-demand read", [await failed(onDemand.query(crash)), await count(onDemand)], ["crashed", [{ n: 2 }]]],
+  ];
+}
+
 async function plainSql(env: PgBindings): Promise<Check[]> {
   const db = connect(env, "plain");
   await db.exec(SETUP);
@@ -70,6 +99,7 @@ async function plainSql(env: PgBindings): Promise<Check[]> {
     ["a SELECT that writes", sequence.rows, [{ n: 3 }]],
     ["reads its own writes when staleness is allowed", stale.rows, [{ n: 2 }]],
     ["another client sees the write at once", other.rows, [{ n: 2 }]],
+    ["pgvector on demand", await nearest(env), [{ id: 2 }, { id: 1 }]],
     ["on demand", onDemand.rows, [{ name: "Ada" }, { name: "Bob" }]],
     ["error details", [failure instanceof PgError, failure.code, failure.constraint], [true, "23505", "people_name_key"]],
     ["transaction sees itself", committed, 3],
@@ -127,7 +157,7 @@ async function orm(env: PgBindings): Promise<Check[]> {
 
 export default {
   async fetch(_request, env) {
-    const checks = (await Promise.all([plainSql(env), contention(env), orm(env)])).flat();
+    const checks = (await Promise.all([plainSql(env), contention(env), orm(env), crashes(env)])).flat();
     return Response.json(checks.map(([name, actual, expected]) => ({ name, actual: JSON.stringify(actual), expected: JSON.stringify(expected) })));
   },
 } satisfies ExportedHandler<Env>;

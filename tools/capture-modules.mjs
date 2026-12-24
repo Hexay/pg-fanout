@@ -9,6 +9,7 @@ const EXERCISE_SQL = [
   "do $$ begin perform 1; end $$",
   "select to_tsvector('english', 'running dogs')",
   "create table t(id serial primary key, v text); insert into t(v) values ('x'); select * from t",
+  "create extension vector",
 ];
 
 const RuntimeModule = WebAssembly.Module;

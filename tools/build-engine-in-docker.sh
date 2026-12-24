@@ -1,6 +1,6 @@
 #!/bin/bash
 # Runs inside electricsql/pglite-builder, in a patched postgres-pglite checkout. Output: /pglite/bin/pglite.*
-# Upstream's build-pglite.sh minus contrib, other extensions and pg_dump, and with a capped make -j.
+# Upstream's build-pglite.sh minus contrib, extensions other than pgvector, and pg_dump, and with a capped make -j.
 # No -u: upstream's fragments read unset variables.
 set -eo pipefail
 JOBS=${JOBS:-5}
@@ -18,6 +18,15 @@ done
 for dir in src/include src/timezone src/backend src/backend/snowball src/pl/plpgsql src/makefiles; do
   emmake make PORTNAME=emscripten -C "$dir" install
 done
+
+# pgvector finds Postgres through pg_config. SIMD lets the compiler vectorize its distance functions.
+build -C src/bin/pg_config all
+emmake make PORTNAME=emscripten -C src/bin/pg_config install
+emmake make PORTNAME=emscripten -C src install-local
+PATH=$PATH:/pglite/bin build USE_PGXS=1 OPTFLAGS=-msimd128 -C pglite/other_extensions/vector all
+PATH=$PATH:/pglite/bin emmake make PORTNAME=emscripten USE_PGXS=1 OPTFLAGS=-msimd128 -C pglite/other_extensions/vector install
+# Only for upgrading from versions of pgvector that were never included here.
+rm -f /pglite/share/postgresql/extension/vector--*--*.sql
 
 build -C src/backend pglite-exported-functions
 # Exported for C++ extensions, which are not built here. They need JavaScript exceptions, which cannot be paused through.

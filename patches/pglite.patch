@@ -1,16 +1,17 @@
 diff --git a/packages/pglite/src/pglite.ts b/packages/pglite/src/pglite.ts
-index 6d28c74..3276b91 100644
+index 6d28c74..655b36b 100644
 --- a/packages/pglite/src/pglite.ts
 +++ b/packages/pglite/src/pglite.ts
-@@ -144,6 +144,7 @@ export class PGlite
+@@ -144,6 +144,8 @@ export class PGlite
    #popen_fn: number = -1
    #pclose_fn: number = -1
    externalCommandStreamFd: number | null = null
 +  #suspendableMainLoop?: () => Promise<void>
++  #crash?: Error
    #running: boolean = false
  
    static readonly defaultStartParams = [
-@@ -372,10 +373,20 @@ export class PGlite
+@@ -372,10 +374,20 @@ export class PGlite
        },
        instantiateWasm: (imports, successCallback) => {
          const moduleUrl = new URL('../release/pglite.wasm', import.meta.url)
@@ -31,7 +32,7 @@ index 6d28c74..3276b91 100644
              // @ts-ignore wrong type in Emscripten typings
              successCallback(instance, module)
            })
-@@ -907,7 +918,42 @@ export class PGlite
+@@ -907,7 +919,43 @@ export class PGlite
     * @param message The postgres wire protocol message to execute
     * @returns The direct message data response produced by Postgres
     */
@@ -72,10 +73,11 @@ index 6d28c74..3276b91 100644
 +
 +  /** Yields each time the caller must run PostgresMainLoopOnce. */
 +  *#execProtocolSteps(message: Uint8Array): Generator<void, Uint8Array, void> {
++    if (this.#crash) throw this.#crash
      const mod = this.mod!
  
      this.#readOffset = 0
-@@ -945,7 +991,7 @@ export class PGlite
+@@ -945,7 +993,7 @@ export class PGlite
          let sp: number
          try {
            sp = mod.stackSave()
@@ -84,7 +86,32 @@ index 6d28c74..3276b91 100644
          } catch (e: any) {
            mod.stackRestore(sp!)
            // we catch here only the "known" exceptions
-@@ -994,7 +1040,12 @@ export class PGlite
+@@ -957,6 +1005,11 @@ export class PGlite
+             // that we call whenever the exception longjmp is executed
+             // like this we also just need to setjmp only once, in a similar fashion to the original code.
+             mod._PostgresMainLongJmp()
++          } else {
++            // a trap, a stack overflow or an exit: no Postgres code ran to clean up, so nothing here can be trusted
++            this.#crash = new Error(`Postgres crashed: ${e?.message ?? e}`)
++            this.#crash.name = 'PostgresCrash'
++            throw this.#crash
+           }
+           // even if there is an exception caused by one of the batched queries,
+           // we need to continue processing the rest without throwing.
+@@ -965,8 +1018,10 @@ export class PGlite
+         }
+       }
+     } finally {
+-      mod._PostgresSendReadyForQueryIfNecessary()
+-      mod._pgl_pq_flush()
++      if (!this.#crash) {
++        mod._PostgresSendReadyForQueryIfNecessary()
++        mod._pgl_pq_flush()
++      }
+     }
+ 
+     this.#outputData = []
+@@ -994,7 +1049,12 @@ export class PGlite
      message: Uint8Array,
      { syncToFs = true }: ExecProtocolOptions = {},
    ) {

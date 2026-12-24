@@ -9,6 +9,8 @@ import type { PgBindings } from "./bindings";
 import { DurableSql } from "./sql";
 import type { PageStore } from "./store";
 import { SqlBase } from "./sql-base";
+import { isCrash } from "./statement";
+import { isTablePath } from "./paths";
 
 const SABOTAGE_DROP_RATE = 0.2;
 
@@ -64,15 +66,26 @@ export abstract class Replica extends DurableObject<PgBindings> {
 
   /** Postgres is one session, and its file system must not move under it: one caller at a time. */
   protected exclusive<T>(run: () => Promise<T>): Promise<T> {
-    const result = this.queue.then(run);
+    const result = this.queue.then(run).catch((error) => {
+      if (isCrash(error)) this.pg = undefined;
+      throw error;
+    });
     this.queue = result.catch(() => {});
     return result;
   }
 
   protected async fetchPart(cursor?: PullCursor) {
     const part = (await this.store.pull(this.base.version(), cursor, this.base instanceof OnDemandBase)) as PullPart;
-    if (this.sabotaged) part.delta.pages = part.delta.pages.filter(() => Math.random() > SABOTAGE_DROP_RATE);
+    if (this.sabotaged) this.dropTablePages(part.delta);
     return part;
+  }
+
+  /** Leaves old table pages in place. Postgres itself would notice a missing page or a damaged catalog. */
+  private dropTablePages(delta: Delta) {
+    const files = new Map(this.base.nodes());
+    for (const { path, node } of delta.nodes) if (node) files.set(path, node);
+    const tables = new Set([...files].filter(([path]) => isTablePath(path)).map(([, { ino }]) => ino));
+    delta.pages = delta.pages.filter(({ ino, idx }) => !tables.has(ino) || !this.base.readPage(ino, idx)?.some(Boolean) || Math.random() > SABOTAGE_DROP_RATE);
   }
 
   /**

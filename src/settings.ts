@@ -29,6 +29,8 @@ export const POSTGRES_SETTINGS = [
   "full_page_writes = off",
   "synchronous_commit = on",
   "log_min_error_statement = panic",
+  // V8's own stack runs out at about 600 kB of this one, and that kills Postgres instead of failing the query.
+  "max_stack_depth = 400kB",
   // Recovery arms this timer, and the pending timer keeps a replaced Postgres in memory for 10 s.
   "log_startup_progress_interval = 0",
 ];

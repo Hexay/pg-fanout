@@ -5,7 +5,7 @@ pg-fanout is under the [MIT license](../LICENSE), except for these parts:
 | Part | License |
 |---|---|
 | `vendor/pglite-fanout.tgz`, a modified [PGlite](https://github.com/electric-sql/pglite) | Apache 2.0 |
-| PostgreSQL, inside that package | PostgreSQL License |
+| PostgreSQL and [pgvector](https://github.com/pgvector/pgvector), inside that package | PostgreSQL License |
 | pg_dump, from [pglite-tools](https://github.com/electric-sql/pglite/tree/main/packages/pglite-tools) and included in the published package | Apache 2.0 and PostgreSQL License |
 | `patches/postgres-pglite.patch`, changes to PostgreSQL | PostgreSQL License |
 | `patches/pglite.patch`, changes to PGlite | Apache 2.0 |

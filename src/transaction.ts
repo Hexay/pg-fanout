@@ -1,7 +1,7 @@
 import type { PGlite } from "@electric-sql/pglite";
 import { RpcTarget } from "cloudflare:workers";
 import type { PgErrorFields, Rows, Statement } from "./protocol";
-import { pgErrorFields, runStatement } from "./statement";
+import { isCrash, pgErrorFields, runStatement } from "./statement";
 
 /** An open transaction blocks every other write, so a caller that goes quiet loses it. */
 const IDLE_MS = 5000;
@@ -15,12 +15,12 @@ type OrError<T> = Promise<T & { error?: PgErrorFields }>;
 export class Transaction extends RpcTarget {
   private pg: PGlite;
   private publish: () => Promise<Published>;
-  private release: () => void;
+  private release: (error?: unknown) => void;
   private queue: Promise<unknown> = Promise.resolve();
   private idle?: ReturnType<typeof setTimeout>;
   private open = true;
 
-  constructor(pg: PGlite, publish: () => Promise<Published>, release: () => void) {
+  constructor(pg: PGlite, publish: () => Promise<Published>, release: (error?: unknown) => void) {
     super();
     this.pg = pg;
     this.publish = publish;
@@ -78,9 +78,12 @@ export class Transaction extends RpcTarget {
     this.open = false;
     try {
       if (this.pg.isInTransaction()) await this.pg.exec("rollback");
-      return await this.publish();
-    } finally {
+      const published = await this.publish();
       this.release();
+      return published;
+    } catch (error) {
+      this.release(error);
+      throw error;
     }
   }
 
@@ -90,6 +93,12 @@ export class Transaction extends RpcTarget {
       clearTimeout(this.idle);
       try {
         return await run();
+      } catch (error) {
+        if (this.open && isCrash(error)) {
+          this.open = false;
+          this.release(error);
+        }
+        throw error;
       } finally {
         if (this.open) this.expectCall();
       }

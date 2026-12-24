@@ -61,13 +61,15 @@ export class Reader extends Replica {
     const running = this.exclusive(async () => {
       const [output, encoder] = [writable.getWriter(), new TextEncoder()];
       try {
-        for await (const piece of exportSql(this.pg!, dumpWith(this.pg!))) await output.write(encoder.encode(piece));
+        const pg = this.pg ?? (await this.start());
+        for await (const piece of exportSql(pg, dumpWith(pg))) await output.write(encoder.encode(piece));
         await output.close();
       } catch (error) {
         await output.abort(error).catch(() => {});
+        throw error;
       }
     });
-    this.ctx.waitUntil(running);
+    this.ctx.waitUntil(running.catch(() => {}));
     return readable;
   }
 
@@ -88,7 +90,8 @@ export class Reader extends Replica {
 
   private query(statement: Statement) {
     return this.exclusive(async () => {
-      const pg = this.pg!;
+      // An earlier query in the queue may have crashed it.
+      const pg = this.pg ?? (await this.start());
       let rows: Rows = [];
       let error: PgErrorFields | undefined;
       try {
@@ -118,12 +121,13 @@ export class Reader extends Replica {
 
   private async start() {
     const { horizon } = await this.pull();
-    await this.bootAt(horizon);
+    return this.bootAt(horizon);
   }
 
   private async bootAt(horizon?: Horizon) {
     const pg = await this.boot();
     this.show(horizon ?? flushPages(pg));
+    return pg;
   }
 
   /** Booting cannot wait for a page. Only a rewritten catalog can be missing then: get it and boot again. */
@@ -151,7 +155,7 @@ export class Reader extends Replica {
       const pg = this.pg;
       this.pg = undefined;
       const { horizon, restarted } = await this.pull();
-      if (restarted) return this.bootAt(horizon);
+      if (restarted) return void (await this.bootAt(horizon));
       this.pg = pg;
       this.show(horizon);
     });
