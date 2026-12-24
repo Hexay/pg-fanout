@@ -1,4 +1,4 @@
-import type { Delta, FileNode } from "./delta.ts";
+import { type Delta, type FileNode, ownPage } from "./delta.ts";
 import { keyRange, Overlay, pageKey } from "./overlay.ts";
 import type { PageBase } from "./page-fs.ts";
 import { asBytes, type Sql, toNode } from "./sql.ts";
@@ -49,7 +49,9 @@ export class SqlBase implements PageBase {
    * is still the old one, and pulling from it again repairs any pages that were already saved.
    */
   apply(delta: Delta, version?: number) {
-    this.recent.apply(delta);
+    // A delta of this size is spilled at once, so its pages are not worth copying.
+    const spills = delta.pages.length >= SPILL_PAGES;
+    this.recent.apply(spills ? delta : { ...delta, pages: delta.pages.map((page) => ({ ...page, data: ownPage(page.data) })) });
     if (version !== undefined) this.current = version;
     if (this.recent.pageCount() >= SPILL_PAGES) this.spill(version);
   }

@@ -1,4 +1,4 @@
-import { type Delta, type FileNode, PAGE_BYTES } from "./delta.ts";
+import { type Delta, type FileNode, ownPage, PAGE_BYTES } from "./delta.ts";
 import { pageKey, splitKey } from "./overlay.ts";
 import type { PageBase } from "./page-fs.ts";
 import { FsError, isTablePath } from "./paths.ts";
@@ -64,7 +64,7 @@ export class OnDemandBase implements PageBase {
     for (const { ino, from } of delta.cuts) {
       for (const key of this.cache.keys()) if (splitKey(key).ino === ino && splitKey(key).idx >= from) this.cache.delete(key);
     }
-    for (const { ino, idx, data } of delta.pages) if (this.cache.has(pageKey(ino, idx))) this.cache.set(pageKey(ino, idx), data);
+    for (const { ino, idx, data } of delta.pages) if (this.cache.has(pageKey(ino, idx))) this.cache.set(pageKey(ino, idx), ownPage(data));
     this.catalogs.apply({ ...delta, pages: delta.pages.filter(({ ino }) => !this.tables.has(ino)) }, version);
   }
 
@@ -80,7 +80,7 @@ export class OnDemandBase implements PageBase {
     try {
       const pages = await this.fetchPages(this.version(), ino, idx, count);
       if (!pages) throw new Error(`version ${this.version()} is gone from the store`);
-      pages.forEach((page, i) => this.cache.set(pageKey(ino, idx + i), page ?? HOLE));
+      pages.forEach((page, i) => this.cache.set(pageKey(ino, idx + i), page ? ownPage(page) : HOLE));
       this.fetchedPages += count;
       this.wanted = undefined;
       for (const key of this.cache.keys()) {

@@ -19,6 +19,9 @@ export interface PageChange {
   data: Uint8Array;
 }
 
+/** Pages arrive as views into one large buffer. Whoever keeps a page must not keep all of that. */
+export const ownPage = (data: Uint8Array) => (data.byteLength === data.buffer.byteLength ? data : data.slice());
+
 /** Pages at or past `from` are gone; pages in the same delta are applied after cuts. */
 export interface Cut {
   ino: number;

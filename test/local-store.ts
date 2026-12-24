@@ -4,9 +4,13 @@ import { DurableSql } from "../src/sql";
 import { PageStore as Store } from "../src/store";
 import { rememberAll } from "./rewind";
 
+/** Each is a copy of a whole database, so a long run must drop old ones. */
+const MOMENTS_KEPT = 30;
+
 /** Outlive the objects, but not workerd itself. */
 const moments = new Map<string, ReturnType<typeof rememberAll>>();
 const pending = new Map<string, string>();
+let remembered = 0;
 
 function rewindIfAsked(ctx: DurableObjectState) {
   const bookmark = pending.get(ctx.id.toString());
@@ -24,8 +28,9 @@ export class PageStore extends Store {
   protected override get timeTravel(): TimeTravel {
     if ((this.env as PgBindings & Env).API_TOKEN !== "local-test-token") return super.timeTravel;
     const remember = async () => {
-      const bookmark = `local-${moments.size}`;
+      const bookmark = `local-${remembered++}`;
       moments.set(bookmark, rememberAll(new DurableSql(this.ctx.storage)));
+      if (moments.size > MOMENTS_KEPT) moments.delete(moments.keys().next().value!);
       return bookmark;
     };
     return {
