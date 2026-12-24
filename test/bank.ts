@@ -15,8 +15,9 @@ const SETUP = `
 const CHECK = `
   select (select count(*)::int from ledger) as n, (select coalesce(max(seq), 0) from ledger) as top,
     (select sum(balance)::int from account) as total,
-    (select count(*)::int from account a where balance <> ${OPENING_BALANCE}
-      + coalesce((select sum(amount) from ledger where dst = a.id), 0) - coalesce((select sum(amount) from ledger where src = a.id), 0)) as wrong,
+    (select count(*)::int from account a left join (
+        select id, sum(moved) as moved from (select dst as id, amount as moved from ledger union all select src, -amount from ledger) m group by id
+      ) l using (id) where balance <> ${OPENING_BALANCE} + coalesce(moved, 0)) as wrong,
     (select count(*)::int from churn) as churn, (select sum(length(pad))::int from churn) as pad`;
 const CHECK_BY_INDEX = `set enable_seqscan = off; ${CHECK}`;
 const CHECK_BY_SCAN = `set enable_indexscan = off; set enable_indexonlyscan = off; set enable_bitmapscan = off; set enable_seqscan = on; ${CHECK}`;
@@ -40,6 +41,7 @@ export class Bank {
   private server: Api;
   private db: string;
   private ackedVersion = 0;
+  private ackedTop = 0;
   private topAtVersion = new Map<number, number>();
   private readerVersion = new Map<string, number>();
 
@@ -66,6 +68,7 @@ export class Bank {
     if (!reply.ok) return false;
     const { version, rows, publishedPages } = reply.body;
     this.acked.set(token, rows[0].top);
+    this.ackedTop = Math.max(this.ackedTop, rows[0].top);
     this.recordTop(version, rows[0].top, writer);
     this.ackedVersion = Math.max(this.ackedVersion, version);
     this.writeMs.push(reply.ms);
@@ -79,7 +82,7 @@ export class Bank {
 
   /** `fresh` asks for everything acknowledged so far, so it must also see it. */
   async check(reader: string, fresh: boolean) {
-    const [atLeast, mustSee] = [fresh ? this.ackedVersion : 0, fresh ? Math.max(0, ...this.acked.values()) : 0];
+    const [atLeast, mustSee] = [fresh ? this.ackedVersion : 0, fresh ? this.ackedTop : 0];
     const sql = Math.random() < 0.5 ? CHECK_BY_INDEX : CHECK_BY_SCAN;
     const reply = await this.server.post(`${this.db}/${reader}?atLeast=${atLeast}`, sql);
     if (!reply.ok) return void this.readErrors.push(String(reply.body.error));
