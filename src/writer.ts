@@ -1,6 +1,7 @@
 import type { PGlite } from "@electric-sql/pglite";
 import { splitDelta } from "./delta";
 import { flushPages } from "./follow";
+import { Connections } from "./connections";
 import { Replica, type Vitals } from "./replica";
 import { type RecoveryPoint, RecoveryPoints } from "./recovery-points";
 import type { RestoreNote, RestorePoint } from "./restore";
@@ -27,9 +28,22 @@ export class Writer extends Replica {
   private crashAt?: CrashPoint;
   private recoveryPoints = new RecoveryPoints(this.sql);
 
+  private connections = new Connections({
+    exclusive: (run) => this.exclusive(run),
+    postgres: async () => this.pg ?? (await this.takeOver()),
+    hasChanges: () => this.fs!.hasChanges(),
+    publish: (pg) => this.publish(pg),
+  });
+
+  /** Accepts a WebSocket that carries Postgres's own protocol. Only `Database.accept` calls this. */
+  override fetch(request: Request) {
+    return this.connections.accept(request);
+  }
+
   write(statement: Statement): Promise<WriteReply> {
     return this.exclusive(async () => {
       const pg = this.pg ?? (await this.takeOver());
+      await this.connections.pause(pg);
       let rows: Rows = [];
       let error: PgErrorFields | undefined;
       try {
@@ -52,6 +66,7 @@ export class Writer extends Replica {
     return new Promise((resolve, reject) => {
       this.exclusive(async () => {
         const pg = this.pg ?? (await this.takeOver());
+        await this.connections.pause(pg);
         await pg.exec("begin");
         await new Promise<void>((ended, failed) => {
           resolve(new Transaction(pg, () => this.publish(pg), (error) => (error ? failed(error) : ended())));

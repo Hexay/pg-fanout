@@ -1,5 +1,6 @@
+import { Client, neonConfig } from "@neondatabase/serverless";
 import { Bank } from "./bank.ts";
-import { Api, type Reply, Server } from "./server.ts";
+import { Api, LOCAL_TOKEN, type Reply, Server } from "./server.ts";
 
 // Memory, consistency and read scaling on a real deployment, inside a row-write budget.
 // The Free plan's 100,000 writes a day are shared by every Durable Object in the account.
@@ -126,6 +127,36 @@ async function crashes() {
   }
 }
 
+/** An ordinary driver, connected over a WebSocket. Must come last: it uses the main writer, which shuts out w1. */
+async function connections() {
+  neonConfig.wsProxy = () => `${(url ?? "http://127.0.0.1:8831").replace(/^https?:\/\//, "")}/${db}x/postgres`;
+  neonConfig.useSecureWebSocket = Boolean(url);
+  neonConfig.webSocketConstructor = WebSocket;
+  const open = async () => {
+    const client = new Client({ user: "me", password: process.env.TOKEN ?? LOCAL_TOKEN, database: "any", host: "any" });
+    await client.connect();
+    return client;
+  };
+  const timed = async (run: () => Promise<unknown>) => {
+    const started = performance.now();
+    await run();
+    return performance.now() - started;
+  };
+  const [a, b] = [await open(), await open()];
+  await a.query("set app.tenant = 'a'");
+  if ((await b.query("select current_setting('app.tenant', true) as tenant")).rows[0].tenant) throw new Error("a setting leaked to another connection");
+  if ((await a.query("select current_setting('app.tenant') as tenant")).rows[0].tenant !== "a") throw new Error("a connection lost its setting");
+  const [reads, writes]: number[][] = [[], []];
+  for (let i = 0; i < 30; i++) {
+    reads!.push(await timed(() => a.query("select count(*) from item where id = $1", [i])));
+    writes!.push(await timed(() => a.query("insert into item (id) values ($1)", [100_000 + i])));
+  }
+  await Promise.all([a.end(), b.end()]);
+  const { rows } = (await ask("w", "select count(*)::int as n from item where id >= 100000")).body;
+  if (rows[0].n !== 30) throw new Error(`${rows[0].n} of 30 rows written by a connection were found`);
+  console.log(`Postgres connection: read p50 ${percentile(reads!, 0.5)} ms, write p50 ${percentile(writes!, 0.5)} ms`);
+}
+
 function report(phase: string) {
   const restarts = [...instances].map(([object, seen]) => `${object.split("/")[1]}:${seen.size - 1}`).join(" ");
   console.log(`[${phase}] rows written so far ${spent()}; restarts ${restarts}; errors ${JSON.stringify([...errors])}`);
@@ -165,6 +196,7 @@ try {
   await onDemand();
   await vectors();
   await crashes();
+  await connections();
   await watched.request("GET", `${db}/stats`);
   report("writer crashes, 4 asked for");
   console.log(`${bank.reads} checked reads, ${bank.acked.size} acknowledged writes, ${bank.violations.length} violations ${bank.violations.slice(0, 3)}`);

@@ -26,7 +26,11 @@
       "default": "./dist/drizzle.js"
     }
   },
+  "bin": {
+    "pg-fanout": "bin/pg-fanout.mjs"
+  },
   "files": [
+    "bin",
     "dist",
     "docs/licenses.md"
   ],
@@ -40,6 +44,7 @@
     "torture": "tsx test/torture.ts",
     "on-demand": "tsx test/on-demand.ts",
     "restore": "tsx test/restore.ts",
+    "clients": "tsx test/clients.ts",
     "latency": "tsx test/latency.ts",
     "deployed": "tsx test/deployed.ts",
     "build": "node tools/build-package.mjs",
@@ -57,12 +62,16 @@
   "devDependencies": {
     "@electric-sql/pglite": "file:vendor/pglite-fanout.tgz",
     "@electric-sql/pglite-tools": "0.4.10",
+    "@neondatabase/serverless": "^1.2.2",
     "@types/emscripten": "^1.41.6",
     "@types/node": "^22",
+    "@types/pg": "^8.23.1",
     "async-mutex": "^0.4.1",
     "buffer": "^6.0.3",
     "drizzle-orm": "^0.45.4",
     "esbuild": "^0.28.2",
+    "pg": "^8.23.1",
+    "postgres": "^4.3.0",
     "tinytar": "^0.1.0",
     "tsx": "^4.23.16",
     "typescript": "^5.9.0",

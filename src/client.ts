@@ -1,7 +1,7 @@
 import type { PgBindings } from "./bindings.ts";
 import type { PgErrorFields, Statement } from "./protocol.ts";
 import type { RestorePoint } from "./restore.ts";
-import { MAIN_WRITER } from "./settings.ts";
+import { MAIN_WRITER, PASSWORD_HEADER } from "./settings.ts";
 
 export interface ConnectOptions {
   /** How many readers share the load. Each is its own Postgres. Default 1. */
@@ -68,6 +68,7 @@ interface RemoteWriter {
   write(statement: Statement): Promise<Reply>;
   begin(): Promise<RemoteTransaction>;
   restore(to: RestorePoint): Promise<{ version: number; undo: string; at?: number }>;
+  fetch(request: Request): Promise<Response>;
 }
 interface RemoteStore {
   bookmark(): Promise<string>;
@@ -166,6 +167,16 @@ export class Database implements Queryable {
   export(): Promise<ReadableStream<Uint8Array>> {
     const exporter = this.bindings.PG_READER.getByName(`${this.name}/r:export`) as RemoteReader;
     return exporter.export({ atLeast: this.seen, maxStaleMs: 0 });
+  }
+
+  /**
+   * Lets any Postgres client connect, over a WebSocket that carries Postgres's own protocol. The client can do anything
+   * to this database, so the password must be a secret. The user and database names it sends are ignored.
+   */
+  async accept(request: Request, { password }: { password: string }): Promise<Response> {
+    if (!password) throw new Error("accept() needs a password");
+    if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") return new Response("this address is for Postgres clients, over a WebSocket", { status: 426 });
+    return this.writer().fetch(new Request("https://writer/", { headers: { upgrade: "websocket", [PASSWORD_HEADER]: encodeURIComponent(password) } }));
   }
 
   private async write<T>(statement: Statement): Promise<QueryResult<T>> {

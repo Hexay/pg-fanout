@@ -84,7 +84,7 @@ try {
   const entry = (name) => ({ types: `./dist/${name}.d.ts`, default: `./dist/${name}.js` });
   const manifest = {
     name: "@electric-sql/pglite",
-    version: `${VERSION}+fanout.4`,
+    version: `${VERSION}+fanout.5`,
     private: true,
     description: "Modified PGlite for pg-fanout, see NOTICE",
     license: "Apache-2.0",

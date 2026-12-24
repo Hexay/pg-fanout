@@ -46,7 +46,7 @@ export class Api {
   }
 }
 
-const LOCAL_TOKEN = "local-test-token";
+export const LOCAL_TOKEN = "local-test-token";
 
 /** A local workerd with its own storage directory, which survives `kill` and `start`. */
 export class Server extends Api {

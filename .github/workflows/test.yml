@@ -20,7 +20,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        script: [typecheck, test, "test:package", torture, on-demand, restore, deployed]
+        script: [typecheck, test, "test:package", torture, on-demand, restore, clients, deployed]
     steps:
       - uses: actions/checkout@v7
         with:

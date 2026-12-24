@@ -476,6 +476,20 @@ index 36eb6c4..b8c8246 100644
  	pgstat_report_wait_end();
  
  	if (returnCode < 0)
+diff --git a/src/backend/utils/misc/guc.c b/src/backend/utils/misc/guc.c
+index f4bbc04..9f16acd 100644
+--- a/src/backend/utils/misc/guc.c
++++ b/src/backend/utils/misc/guc.c
+@@ -1196,7 +1196,8 @@ add_placeholder_variable(const char *name, int elevel)
+ 	gen->context = PGC_USERSET;
+ 	gen->group = CUSTOM_OPTIONS;
+ 	gen->short_desc = "GUC placeholder variable";
+-	gen->flags = GUC_NO_SHOW_ALL | GUC_NOT_IN_SAMPLE | GUC_CUSTOM_PLACEHOLDER;
++	/* pg-fanout: shown in pg_settings, so that connections can keep their own values */
++	gen->flags = GUC_NOT_IN_SAMPLE | GUC_CUSTOM_PLACEHOLDER;
+ 	gen->vartype = PGC_STRING;
+ 
+ 	/*
 diff --git a/src/include/access/clog.h b/src/include/access/clog.h
 index 7eb3ffe..b60ebf1 100644
 --- a/src/include/access/clog.h

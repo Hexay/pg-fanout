@@ -6,7 +6,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 
 // Installs the packed library into an empty project, as a user would, and runs test/package/worker.ts there.
 const ROOT = new URL("..", import.meta.url).pathname;
-const PORT = 8841;
+const [PORT, PROXY_PORT] = [8841, 8842];
 const project = mkdtempSync(join(tmpdir(), "pg-fanout-package-"));
 const run = (command: string, args: string[], cwd = project) => execFileSync(command, args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "inherit"] });
 const TSCONFIG = {
@@ -21,6 +21,17 @@ async function results() {
     if (response) throw new Error((await response.text()).slice(0, 1500));
   }
   throw new Error("wrangler dev did not start");
+}
+
+/** The installed command, as a user would run it. */
+async function viaPsql() {
+  const proxy = spawn(join(project, "node_modules/.bin/pg-fanout"), ["proxy", `http://127.0.0.1:${PORT}/postgres`, String(PROXY_PORT)], { stdio: ["ignore", "pipe", "inherit"] });
+  try {
+    await new Promise((resolve) => proxy.stdout.once("data", resolve));
+    return run("psql", ["-XAtc", "select 'connected'", `postgres://me:secret@127.0.0.1:${PROXY_PORT}/psql`]).trim();
+  } finally {
+    proxy.kill();
+  }
 }
 
 let server: ChildProcess | undefined;
@@ -40,6 +51,7 @@ try {
 
   server = spawn(join(project, "node_modules/.bin/wrangler"), ["dev", "--port", String(PORT), "--inspector-port", "9841"], { cwd: project, detached: true, stdio: "ignore" });
   const checks = await results();
+  checks.push({ name: "psql through the proxy", actual: await viaPsql(), expected: "connected" });
   for (const { name, actual, expected } of checks) console.log(actual === expected ? `ok: ${name}` : `FAIL: ${name}\n  got      ${actual}\n  expected ${expected}`);
   process.exitCode = checks.every(({ actual, expected }) => actual === expected) ? 0 : 1;
 } finally {

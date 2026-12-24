@@ -156,7 +156,8 @@ async function orm(env: PgBindings): Promise<Check[]> {
 }
 
 export default {
-  async fetch(_request, env) {
+  async fetch(request, env) {
+    if (new URL(request.url).pathname === "/postgres") return connect(env, "psql").accept(request, { password: "secret" });
     const checks = (await Promise.all([plainSql(env), contention(env), orm(env), crashes(env)])).flat();
     return Response.json(checks.map(([name, actual, expected]) => ({ name, actual: JSON.stringify(actual), expected: JSON.stringify(expected) })));
   },

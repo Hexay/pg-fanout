@@ -73,6 +73,20 @@ restore it could return a moment that had been undone. So the writer keeps bookm
 seconds, only while there are commits, for 30 days. Each covers the quiet period before a commit, so restoring to a time
 when nothing was happening is exact.
 
+## Postgres clients
+
+`accept()` hands a WebSocket to the writer, which speaks Postgres's own protocol over it. Postgres has one session here,
+so connections take turns, as with a transaction pooler:
+
+- A turn lasts until no transaction is open. One that is idle for 30 seconds is rolled back and its connection closed.
+- Settings are swapped in and out between turns, so a `SET` only affects the connection that ran it.
+- Prepared statements get names that no other connection uses. `DISCARD ALL` and `DEALLOCATE ALL` still drop everyone's.
+- An answer that confirms a commit is held back until the store has that commit.
+- Postgres exits if it has to wait for input, so a `COPY ... FROM STDIN` starts once all its data has arrived. It can
+  bring up to 32 MB, and must be sent as a simple query, as psql does.
+
+Cancelling a query and `COMMIT AND CHAIN` do not work. After a restart or a restore, clients must connect again.
+
 ## Exporting
 
 `export()` runs on a reader of its own. pg_dump writes the structure of the database. The rows are read in batches

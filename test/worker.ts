@@ -1,3 +1,4 @@
+import { connect } from "../src/client";
 import type { PgErrorFields } from "../src/protocol";
 import type { CrashPoint } from "../src/writer";
 
@@ -27,6 +28,7 @@ function authorized(request: Request, env: Env) {
  * GET  /:db/export                          -> SQL
  * GET  /:db/bookmark                        -> a bookmark
  * POST /:db/w/restore  bookmark, or ms since 1970 -> { version, undo }
+ * GET  /:db/postgres, a WebSocket           -> Postgres's own protocol; the password is API_TOKEN
  * GET  /:db/stats                           -> { head, folded, foldedPages, logBytes, bytes, rowsWritten }
  */
 async function route(request: Request, env: Env): Promise<unknown> {
@@ -55,6 +57,8 @@ async function route(request: Request, env: Env): Promise<unknown> {
 
 export default {
   async fetch(request, env) {
+    const [, database, target] = new URL(request.url).pathname.split("/");
+    if (target === "postgres" && env.API_TOKEN) return connect(env, database!).accept(request, { password: env.API_TOKEN });
     if (!authorized(request, env)) return Response.json({ error: "unauthorized" }, { status: 401 });
     try {
       const result = await route(request, env);
