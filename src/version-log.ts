@@ -1,4 +1,4 @@
-import { decodeDelta, type Delta, encodeDelta, type Horizon, splitDelta } from "./delta.ts";
+import { decodeDelta, type Delta, encodeDelta, type Horizon, type PageRange, splitDelta } from "./delta.ts";
 import { keyRange, Overlay, pageKey, splitKey } from "./overlay.ts";
 import { PageHistory } from "./page-history.ts";
 import { isTablePath } from "./paths.ts";
@@ -136,9 +136,9 @@ export class VersionLog {
     return cursor.walk === "pages" ? this.pullPages(cursor, catalogsOnly) : this.pullLog(cursor);
   }
 
-  /** `count` pages of one file as of `version`, or `undefined` if that version was folded into a newer one. */
-  readPages(version: number, ino: number, from: number, count: number) {
-    return version < Math.max(this.folded(), this.floor()) ? undefined : this.history.read(firstSeq(version + 1), ino, from, count);
+  /** The pages of each range as of `version`, or `undefined` if that version was folded into a newer one. */
+  readPages(version: number, ranges: PageRange[]) {
+    return version < Math.max(this.folded(), this.floor()) ? undefined : this.history.read(firstSeq(version + 1), ranges);
   }
 
   isFoldDue({ above }: FoldLimits) {

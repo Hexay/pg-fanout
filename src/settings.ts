@@ -17,6 +17,9 @@ export const FOLD_LIMITS = { above: 12 * MB, keep: 4 * MB };
 /** Without this, reading would mark pages dirty just to cache row visibility in them. */
 export const READER_SETTINGS = ["wal_log_hints = on"];
 
+/** Lets scans announce the pages they will need, so that one trip to the store gets many. */
+export const ON_DEMAND_SETTINGS = ["effective_io_concurrency = 200"];
+
 export const POSTGRES_SETTINGS = [
   "shared_buffers = 16MB",
   "work_mem = 2MB",
@@ -33,4 +36,7 @@ export const POSTGRES_SETTINGS = [
   "max_stack_depth = 400kB",
   // Recovery arms this timer, and the pending timer keeps a replaced Postgres in memory for 10 s.
   "log_startup_progress_interval = 0",
+  "io_method = sync",
+  // Where every page is at hand, announcing reads is only extra work.
+  "effective_io_concurrency = 0",
 ];

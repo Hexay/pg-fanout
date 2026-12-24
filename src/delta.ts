@@ -19,6 +19,13 @@ export interface PageChange {
   data: Uint8Array;
 }
 
+/** `count` pages of one file. */
+export interface PageRange {
+  ino: number;
+  from: number;
+  count: number;
+}
+
 /** Pages arrive as views into one large buffer. Whoever keeps a page must not keep all of that. */
 export const ownPage = (data: Uint8Array) => (data.byteLength === data.buffer.byteLength ? data : data.slice());
 

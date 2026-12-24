@@ -4,7 +4,7 @@ import { flushPages, followSnapshot } from "./follow";
 import { OnDemandBase } from "./on-demand";
 import { dumpWith } from "./postgres";
 import { Replica, type Vitals } from "./replica";
-import { READER_SETTINGS } from "./settings";
+import { ON_DEMAND_SETTINGS, READER_SETTINGS } from "./settings";
 import { SqlBase } from "./sql-base";
 import type { PgErrorFields, Rows, Statement } from "./protocol";
 import { pgErrorFields, runStatement } from "./statement";
@@ -24,6 +24,8 @@ export interface ReadReply extends Vitals {
   refreshed: boolean;
   /** By this instance so far, if it reads on demand. */
   fetchedPages?: number;
+  /** Trips to the store it took to get those. */
+  fetchTrips?: number;
   error?: PgErrorFields;
 }
 
@@ -81,7 +83,7 @@ export class Reader extends Replica {
   /** A reader named `d…` gets table pages on demand; any other keeps a full copy. */
   protected override newBase() {
     if (!this.ctx.id.name?.includes("/d")) return super.newBase();
-    return new OnDemandBase(new SqlBase(this.sql), (...page) => this.store.readPages(...page));
+    return new OnDemandBase(new SqlBase(this.sql), (...wanted) => this.store.readPages(...wanted));
   }
 
   private get onDemand() {
@@ -102,7 +104,7 @@ export class Reader extends Replica {
       } finally {
         if (pg.isInTransaction()) await pg.exec("rollback");
       }
-      return { rows, error, version: this.base.version(), fetchedPages: this.onDemand?.fetchedPages };
+      return { rows, error, version: this.base.version(), fetchedPages: this.onDemand?.fetchedPages, fetchTrips: this.onDemand?.trips };
     });
   }
 
@@ -134,7 +136,7 @@ export class Reader extends Replica {
   private async boot() {
     for (;;) {
       try {
-        return await this.startPostgres(READER_SETTINGS);
+        return await this.startPostgres([...READER_SETTINGS, ...(this.onDemand ? ON_DEMAND_SETTINGS : [])]);
       } catch (error) {
         if (!this.onDemand?.isWaiting() || (await this.onDemand.fetchMissing()) !== 0) throw error;
       }

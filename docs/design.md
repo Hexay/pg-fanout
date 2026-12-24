@@ -38,6 +38,15 @@ The store returns pages as they were at the reader's version, so a query never m
 already folded away, the query is run again on a newer one. Fetched pages stay in memory, up to 16 MB, so they cost no
 row writes.
 
+Each trip to the store costs far more than the pages it carries, so a trip gets as many useful pages as it can:
+
+- Postgres announces the pages a bitmap scan will need. Here an announcement notes which of them are missing, and the
+  next trip gets them all. The planner is told that rows for `= any (list)` are scattered, so it picks such a scan.
+- A scan in order reads ahead, doubling up to 256 pages.
+- Every miss in an index gets more of that index, up to 64 pages at a time.
+
+A join that looks up one row at a time announces nothing, and still takes about one trip per row.
+
 ## Fencing
 
 A starting writer takes a new epoch from the store, which then rejects publishes from any older epoch.

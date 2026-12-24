@@ -1,7 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 import template from "../engine/template.bin";
 import type { PgBindings } from "./bindings";
-import { decodeDelta, type Delta } from "./delta";
+import { decodeDelta, type Delta, type PageRange } from "./delta";
 import type { RecoveryPoint } from "./recovery-points";
 import type { RestoreNote, TimeTravel } from "./restore";
 import { FOLD_LIMITS, MAIN_WRITER } from "./settings";
@@ -70,8 +70,8 @@ export class PageStore extends DurableObject<PgBindings> {
     return this.log.pull(after, cursor, catalogsOnly);
   }
 
-  readPages(version: number, ino: number, from: number, count: number) {
-    return this.log.readPages(version, ino, from, count);
+  readPages(version: number, ranges: PageRange[]) {
+    return this.log.readPages(version, ranges);
   }
 
   stats() {

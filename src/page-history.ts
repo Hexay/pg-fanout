@@ -1,4 +1,4 @@
-import { decodeDelta } from "./delta.ts";
+import { decodeDelta, type PageRange } from "./delta.ts";
 import { keyRange, pageKey } from "./overlay.ts";
 import { asBytes, type Sql } from "./sql.ts";
 
@@ -13,12 +13,16 @@ export class PageHistory {
     this.sql = sql;
   }
 
-  /** `count` pages of a file, given that log rows from `end` on are too new. `null` is a page of zeros. */
-  read(end: number, ino: number, from: number, count: number): (Uint8Array | null)[] {
+  /** The pages of each range, given that log rows from `end` on are too new. `null` is a page of zeros. */
+  read(end: number, ranges: PageRange[]) {
+    const payloads = new Map<number, Map<number, Uint8Array>>();
+    return ranges.map((range) => this.readRange(end, range, payloads));
+  }
+
+  private readRange(end: number, { ino, from, count }: PageRange, payloads: Map<number, Map<number, Uint8Array>>): (Uint8Array | null)[] {
     const index = this.index();
     const folded = this.foldedPages(ino, from, count);
     const cuts = this.cuts.filter((cut) => cut.ino === ino && cut.seq < end);
-    const payloads = new Map<number, Map<number, Uint8Array>>();
     return Array.from({ length: count }, (_, i) => {
       const key = pageKey(ino, from + i);
       const written = index.get(key)?.findLast((seq) => seq < end) ?? -1;

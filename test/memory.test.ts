@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { decodeDelta, type Delta, encodeDelta, PAGE_BYTES } from "../src/delta.ts";
-import { OnDemandBase } from "../src/on-demand.ts";
+import { type FetchPages, OnDemandBase } from "../src/on-demand.ts";
 import { SqlBase } from "../src/sql-base.ts";
 import { memorySql } from "./local.ts";
 
@@ -29,10 +29,11 @@ test("a recent page does not keep the rest of its commit in memory", () => {
 });
 
 test("a page cached on demand does not keep the rest of its commit, or of its fetch, in memory", async () => {
-  const fetchPages = async (_version: number, _ino: number, from: number, count: number) => {
-    const fetched = new Uint8Array(count * PAGE_BYTES);
-    return Array.from({ length: count }, (_, i) => fetched.subarray(i * PAGE_BYTES, (i + 1) * PAGE_BYTES).fill(from + i));
-  };
+  const fetchPages: FetchPages = async (_version, ranges) =>
+    ranges.map(({ from, count }) => {
+      const fetched = new Uint8Array(count * PAGE_BYTES);
+      return Array.from({ length: count }, (_, i) => fetched.subarray(i * PAGE_BYTES, (i + 1) * PAGE_BYTES).fill(from + i));
+    });
   const base = new OnDemandBase(new SqlBase(memorySql()), fetchPages);
   base.apply({ nodes: [TABLE_FILE], cuts: [], pages: [] }, 1);
   for (let idx = 0; idx < PAGES; idx++) {

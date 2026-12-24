@@ -109,7 +109,7 @@ test("pulls agree with the model while commits, folds and restores happen betwee
     const checkOldPages = () => {
       const version = Math.max(1, log.head() - random(12));
       const [ino, from, count] = [1 + random(FILES), random(PAGES), 1 + random(PAGES)];
-      const pages = log.readPages(version, ino, from, count);
+      const pages = log.readPages(version, [{ ino, from, count }, { ino, from, count: 1 }])?.[0];
       assert.equal(pages === undefined, version < Math.max(floor, log.stats().folded));
       pages?.forEach((data, i) => {
         const value = data ? new Uint32Array(data.slice().buffer)[0] : undefined;
@@ -179,5 +179,5 @@ test("a commit abandoned halfway leaves nothing behind", () => {
   const second = log.acquireEpoch();
   assert.throws(() => log.publish(first, 0, part(1, 1)), /fenced off/);
   log.publish(second, 0, part(1, 2));
-  assert.deepEqual(log.readPages(1, 1, 0, 2)!.map((page) => page?.[0]), [undefined, 2]);
+  assert.deepEqual(log.readPages(1, [{ ino: 1, from: 0, count: 2 }])![0]!.map((page) => page?.[0]), [undefined, 2]);
 });

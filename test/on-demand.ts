@@ -17,6 +17,8 @@ const QUERIES: [string, string][] = [
   ["one row by key", "select * from t where id = 77777"],
   ["the same row again", "select * from t where id = 77777"],
   ["50 scattered rows", "select count(*)::int as n, sum(length(v))::int as chars from t where id = any (select g * 2399 from generate_series(1, 50) g)"],
+  ["50 rows by a list of keys", `select count(*)::int as n, sum(length(v))::int as chars from t where id = any ('{${Array.from({ length: 50 }, (_, i) => 1200 + i * 2311)}}')`],
+  ["100 rows by a range of another index", "select count(*)::int as n, sum(length(v))::int as chars from t where k between 5000 and 5099"],
   ["whole table", AGGREGATE],
   ["index-only count", "select count(*)::int as n from t where id between 1000 and 90000"],
   ["plpgsql with an exception handler", "do $$ declare n int; begin begin select count(*) into n from t where v like 'x%'; raise exception 'caught'; exception when others then null; end; end $$; select 1 as done"],
@@ -24,21 +26,27 @@ const QUERIES: [string, string][] = [
   ["external sort and join", "select count(*)::int as n from (select a.id from t a join t b on a.id = b.id + 1 order by a.v desc) s"],
 ];
 
+/** Shapes whose pages Postgres announces. One trip per row would take 50 or more. */
+const BATCHED = /list of keys|range of another index/;
+const MOST_BATCHED_TRIPS = 12;
+
 async function compare(step: string, version: number) {
   for (const [name, sql] of QUERIES) {
-    const before = (await run("d1", "select 1", version)).fetchedPages;
+    const before = await run("d1", "select 1", version);
     const full = await run("r1", sql, version);
     const onDemand = await run("d1", sql, version);
     assert.deepEqual(onDemand.rows, full.rows, `${step}: ${name}`);
-    console.log(`${step}: ${name.padEnd(34)} fetched ${String(onDemand.fetchedPages - before).padStart(5)} pages, ${String(onDemand.ms).padStart(5)} ms (full copy ${full.ms} ms)`);
+    const trips = onDemand.fetchTrips - before.fetchTrips;
+    if (BATCHED.test(name)) assert.ok(trips <= MOST_BATCHED_TRIPS, `${step}: ${name}: ${trips} trips`);
+    console.log(`${step}: ${name.padEnd(34)} fetched ${String(onDemand.fetchedPages - before.fetchedPages).padStart(5)} pages in ${String(trips).padStart(3)} trips, ${String(onDemand.ms).padStart(5)} ms (full copy ${full.ms} ms)`);
   }
 }
 
 try {
   await server.start();
-  await run("w1", "create table t (id int primary key, v text)");
+  await run("w1", "create table t (id int primary key, v text, k int); create index on t (k)");
   for (let first = 1; first <= ROWS; first += BATCH) {
-    await run("w1", `insert into t select g, repeat(md5(g::text), 12) from generate_series(${first}, ${first + BATCH - 1}) g`);
+    await run("w1", `insert into t select g, repeat(md5(g::text), 12), (g::bigint * 7919 % ${ROWS})::int from generate_series(${first}, ${first + BATCH - 1}) g`);
   }
   let { version } = await run("w1", `create function count_to(top int) returns int language plpgsql as $$
     declare r record; n int := 0; begin for r in select id from t where id <= top loop n := n + 1; end loop; return n; end $$`);
