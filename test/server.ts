@@ -23,6 +23,11 @@ export class Api {
     this.token = token;
   }
 
+  async text(path: string) {
+    const response = await fetch(`${this.url}/${path}`, { headers: { authorization: `Bearer ${this.token}` } });
+    return response.text();
+  }
+
   post(path: string, body = "") {
     return this.request("POST", path, body);
   }

@@ -1,6 +1,8 @@
 import type { Horizon } from "./delta";
+import { exportSql } from "./export-sql";
 import { flushPages, followSnapshot } from "./follow";
 import { OnDemandBase } from "./on-demand";
+import { dumpWith } from "./postgres";
 import { Replica, type Vitals } from "./replica";
 import { READER_SETTINGS } from "./settings";
 import { SqlBase } from "./sql-base";
@@ -50,6 +52,23 @@ export class Reader extends Replica {
       // Usually this snapshot is too old for the store by now. Reads change nothing, so run it again on a new one.
       await this.refresh();
     }
+  }
+
+  /** The newest version as SQL. Other queries here wait until all of it was taken, so give this a reader of its own. */
+  async export(freshness: Freshness) {
+    await this.read({ sql: "select 1" }, freshness);
+    const { readable, writable } = new IdentityTransformStream();
+    const running = this.exclusive(async () => {
+      const [output, encoder] = [writable.getWriter(), new TextEncoder()];
+      try {
+        for await (const piece of exportSql(this.pg!, dumpWith(this.pg!))) await output.write(encoder.encode(piece));
+        await output.close();
+      } catch (error) {
+        await output.abort(error).catch(() => {});
+      }
+    });
+    this.ctx.waitUntil(running);
+    return readable;
   }
 
   /** Test hook. */

@@ -42,6 +42,23 @@ row writes.
 
 A starting writer takes a new epoch from the store, which then rejects publishes from any older epoch.
 
+## Restoring
+
+Cloudflare can rewind a Durable Object's storage to a bookmark. `restore()` rewinds the store, and with it the store's
+memory of its own version numbers. To keep those from being used twice, the writer first writes down a version above all
+that existed. Before a store answers anyone, it asks the writer for that note, and continues from there. Whoever holds
+an older copy may hold lost commits, so its next pull starts over.
+
+Cloudflare can also look up a bookmark by time, but in our tests that knew nothing of the last 40 seconds, and after a
+restore it could return a moment that had been undone. So the writer keeps bookmarks of its own: at most one every 10
+seconds, only while there are commits, for 30 days. Each covers the quiet period before a commit, so restoring to a time
+when nothing was happening is exact.
+
+## Exporting
+
+`export()` runs on a reader of its own. pg_dump writes the structure of the database. The rows are read in batches
+instead, because pg_dump would have to hold all of them in memory.
+
 ## Storage
 
 The store keeps each recent commit as one row, because Cloudflare bills by row. In the background it folds older

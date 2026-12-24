@@ -3,7 +3,9 @@ import { PGlite } from "@electric-sql/pglite";
 import pgliteData from "@electric-sql/pglite/dist/pglite.data";
 import pgliteWasm from "@electric-sql/pglite/dist/pglite.wasm";
 import { PRECOMPILED } from "../engine/modules";
+import pgDumpWasm from "../engine/pg_dump.wasm";
 import type { PageFS } from "./page-fs";
+import { pgDump } from "./pg-dump";
 import { MB, POSTGRES_SETTINGS } from "./settings";
 
 const WASM_PAGE = 64 * 1024;
@@ -59,3 +61,5 @@ export const bootPostgres = (fs: PageFS, extraSettings: string[] = []) =>
       postgresqlconf: [...POSTGRES_SETTINGS, ...extraSettings],
     }),
   );
+
+export const dumpWith = (pg: PGlite) => (args: string[]) => withoutNodeGlobal(() => pgDump(pg, pgDumpWasm, args));

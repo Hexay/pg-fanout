@@ -9,6 +9,9 @@ drops pages on purpose, and passes only if the checks notice.
 Local `workerd` runs everything on one thread and does not enforce the 128 MB memory limit. Only a deployment shows
 either.
 
+`npm run restore` rewinds a busy database again and again and compares every reader with a record of the past. Local
+`workerd` has no bookmarks, so there `test/local-store.ts` stands in for them.
+
 ## Trying it by hand
 
 `npm run dev` serves the test API in `test/worker.ts`, which runs raw SQL. `w1` is the writer; `r1` and `d1` are readers

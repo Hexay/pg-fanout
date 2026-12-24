@@ -29,6 +29,14 @@ const codeOf = (promise: Promise<unknown>) =>
     return cause instanceof PgError ? cause.code : String(error);
   });
 
+async function copied(env: PgBindings, db: ReturnType<typeof connect>) {
+  const copy = connect(env, "copy");
+  await copy.exec(await new Response(await db.export()).text());
+  await copy.query("insert into pets (name) values ('Rex')");
+  await copy.query("delete from pets");
+  return (await copy.query("select (select count(*)::int from people) as people, (select count(*)::int from pets) as pets, string_agg(name, ',' order by id) as names, (select joined from people where id = 1) as joined from people")).rows;
+}
+
 async function plainSql(env: PgBindings): Promise<Check[]> {
   const db = connect(env, "plain");
   await db.exec(SETUP);
@@ -56,6 +64,7 @@ async function plainSql(env: PgBindings): Promise<Check[]> {
   const deferred = codeOf(db.transaction((tx) => tx.query("insert into pets (owner, name) values (999, 'Ghost')")));
   const endedBySql = codeOf(db.transaction((tx) => tx.query("commit")));
   return [
+    ["export and import", await copied(env, db), [{ people: 3, pets: 0, names: "Ada,Bob,Cyd", joined: JOINED }]],
     ["parameters and types", read.rows, [{ name: "Ada", tags: ["x"], joined: JOINED, balance: "0.00" }]],
     ["a WITH that writes", viaWith.rows, [{ name: "Bob" }]],
     ["a SELECT that writes", sequence.rows, [{ n: 3 }]],

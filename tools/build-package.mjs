@@ -1,7 +1,7 @@
 // Bundles the library into dist/, so that a Worker using it needs no build rules of its own:
 // wrangler already handles .wasm and .bin files.
 import { execFileSync } from "node:child_process";
-import { copyFileSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, copyFileSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
@@ -58,5 +58,6 @@ writeFileSync(join(dist, "index.d.ts"), INDEX_TYPES);
 for (const [from, to] of [["NOTICE", "NOTICE.pglite"], ["LICENSE", "LICENSE.pglite"], ["POSTGRES-LICENSE", "LICENSE.postgres"]]) {
   copyFileSync(join(pglite, from), join(dist, to));
 }
+appendFileSync(join(dist, "NOTICE.pglite"), "\nThis package also contains pg_dump from @electric-sql/pglite-tools 0.4.10, by the same authors and under the same\nlicenses. Its JavaScript wrapper was replaced.\n");
 copyFileSync(join(root, "tools/LICENSE.pgbox"), join(dist, "LICENSE.pgbox"));
 console.log("built dist/");

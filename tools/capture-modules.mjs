@@ -1,6 +1,6 @@
 // Adapted from pgbox (MIT, see LICENSE.pgbox). Records the wasm PGlite compiles at run time, which Workers forbid.
 import { createHash } from "node:crypto";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { PGlite } from "@electric-sql/pglite";
 
 const OUT_DIR = new URL("../engine/", import.meta.url);
@@ -27,6 +27,11 @@ WebAssembly.Module = class extends RuntimeModule {
 const pg = await PGlite.create();
 for (const sql of EXERCISE_SQL) await pg.exec(sql);
 await pg.close();
+
+const { default: startPgDump } = await import("../engine/pg-dump.js");
+const pgDumpWasm = new RuntimeModule(readFileSync(new URL("pg_dump.wasm", OUT_DIR)));
+const instantiateWasm = (imports, done) => void WebAssembly.instantiate(pgDumpWasm, imports).then((instance) => done(instance, pgDumpWasm));
+(await startPgDump({ instantiateWasm })).addFunction(() => 0, "ipi");
 
 mkdirSync(OUT_DIR, { recursive: true });
 const names = [...captured.keys()].sort();

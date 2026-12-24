@@ -74,6 +74,7 @@ interface RemoteStore {
 }
 interface RemoteReader {
   read(statement: Statement, freshness: { atLeast: number; maxStaleMs: number }): Promise<Reply>;
+  export(freshness: { atLeast: number; maxStaleMs: number }): Promise<ReadableStream<Uint8Array>>;
 }
 
 const READ_ONLY_TRANSACTION = "25006";
@@ -156,6 +157,15 @@ export class Database implements Queryable {
     const { version, undo, at } = await this.writer().restore(to);
     this.see(version);
     return { undo, ...(at !== undefined && { at: new Date(at) }) };
+  }
+
+  /**
+   * The whole database as SQL that psql, PGlite or `exec` can run. Complete only if it ends with "-- Export complete".
+   * A reader of its own makes it, so queries do not wait, but the first export writes a full copy of the database.
+   */
+  export(): Promise<ReadableStream<Uint8Array>> {
+    const exporter = this.bindings.PG_READER.getByName(`${this.name}/r:export`) as RemoteReader;
+    return exporter.export({ atLeast: this.seen, maxStaleMs: 0 });
   }
 
   private async write<T>(statement: Statement): Promise<QueryResult<T>> {

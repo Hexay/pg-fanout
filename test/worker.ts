@@ -24,6 +24,7 @@ function authorized(request: Request, env: Env) {
  * POST /:db/r:n   SQL body, ?atLeast=V      -> { rows, version, refreshed, instance, rowsWritten }
  * POST /:db/d:n   the same, but gets table pages when a query needs them; adds { fetchedPages }
  * POST /:db/{w,r,d}:n/crash  ?at=<CrashPoint> -> kills that object
+ * GET  /:db/export                          -> SQL
  * GET  /:db/bookmark                        -> a bookmark
  * POST /:db/w/restore  bookmark, or ms since 1970 -> { version, undo }
  * GET  /:db/stats                           -> { head, folded, foldedPages, logBytes, bytes, rowsWritten }
@@ -32,6 +33,7 @@ async function route(request: Request, env: Env): Promise<unknown> {
   const url = new URL(request.url);
   const [database, target = "", action] = url.pathname.slice(1).split("/");
   if (target === "stats") return env.PG_STORE.getByName(database!).stats();
+  if (target === "export") return new Response(await env.PG_READER.getByName(`${database}/r:export`).export({ maxStaleMs: 0 }));
   if (target === "bookmark") return env.PG_STORE.getByName(database!).bookmark();
   const name = `${database}/${target}`;
   const at = (url.searchParams.get("at") ?? undefined) as CrashPoint | undefined;
@@ -55,7 +57,8 @@ export default {
   async fetch(request, env) {
     if (!authorized(request, env)) return Response.json({ error: "unauthorized" }, { status: 401 });
     try {
-      return Response.json((await route(request, env)) ?? null);
+      const result = await route(request, env);
+      return result instanceof Response ? result : Response.json(result ?? null);
     } catch (error) {
       return Response.json({ error: String(error) }, { status: 500 });
     }

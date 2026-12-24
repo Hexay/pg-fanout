@@ -88,6 +88,11 @@ async function onDemand() {
     fetched = warm.body.fetchedPages;
   }
   await watched.request("GET", `${db}x/stats`);
+  const started = performance.now();
+  const sql = await api.text(`${db}x/export`);
+  const rows = sql.split("\n").filter((line) => line.startsWith("('")).length;
+  if (rows !== 20_000 || !sql.endsWith("-- Export complete\n")) throw new Error(`the export has ${rows} rows and ends with ${sql.slice(-200)}`);
+  console.log(`export: ${(sql.length / 1e6).toFixed(1)} MB in ${Math.round(performance.now() - started)} ms`);
 }
 
 function report(phase: string) {
