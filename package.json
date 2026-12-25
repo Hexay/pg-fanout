@@ -1,6 +1,6 @@
 {
   "name": "pg-fanout",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "Postgres on Cloudflare Durable Objects, with one writer and many read replicas",
   "keywords": [
     "postgres",

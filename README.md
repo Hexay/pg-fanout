@@ -135,17 +135,20 @@ See [docs/design.md](docs/design.md) for details.
 
 ## Performance
 
-Version 0.1.1, measured on Cloudflare's Free plan on 2026-12-24. One run, network time included.
+Version 0.2.0, measured on Cloudflare's Free plan on 2026-12-25. One run, network time included.
 
 | Measurement | Result |
 |---|---|
 | Write, median | 58 ms |
-| Refresh a reader and query it, median / p95 | 70 / 91 ms |
-| Queries per second with 1 / 2 / 3 readers | 33 / 65 / 91 |
-| On-demand reader, one row by key, first time / again | 235 / 21 ms |
-| On-demand reader, 20 scattered rows, first time / again | 1,466 / 25 ms |
+| Refresh a reader and query it, median / p95 | 61 / 90 ms |
+| Queries per second with 1 / 2 / 3 readers | 36 / 75 / 108 |
+| Postgres client, read / write, median | 12 / 31 ms |
+| On-demand reader, one row by key, first time / again | 134 / 23 ms |
+| On-demand reader, 20 scattered rows, first time / again | 132 / 24 ms |
+| Restore to an earlier moment | 2.4 to 3.3 s |
+| Export 8 MB as SQL | 2.2 s |
 
-That run made 307 checked reads and 304 writes, with four forced writer crashes. No write was lost and no read was
+The test also crashed the writer four times and read constantly during the restores. No write was lost and no read was
 wrong.
 
 ## Limitations

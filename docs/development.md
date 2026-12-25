@@ -34,8 +34,8 @@ It includes crash hooks, so do not leave it deployed. It refuses everything unle
 URL=https://... TOKEN=... npm run deployed
 ```
 
-This writes about 25,000 rows against the Free plan's 100,000 a day. `ROW_BUDGET` caps the run. Without `URL` it runs
-against a local server.
+This writes about 31,000 rows against the Free plan's 100,000 a day. `ROW_BUDGET` caps the run. `npm run restore` takes
+the same variables; it writes over 31,000 rows and has no cap. Without `URL`, both run against a local server.
 
 ## Rebuilding Postgres
 
