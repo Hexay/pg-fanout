@@ -9,7 +9,7 @@
   },
   "dependencies": {
     "drizzle-orm": "^0.45.4",
-    "pg-fanout": "^0.1.1"
+    "pg-fanout": "^0.2.0"
   },
   "devDependencies": {
     "typescript": "^5.9.0",
