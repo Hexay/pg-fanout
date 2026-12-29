@@ -73,6 +73,17 @@ restore it could return a moment that had been undone. So the writer keeps bookm
 seconds, only while there are commits, for 30 days. Each covers the quiet period before a commit, so restoring to a time
 when nothing was happening is exact.
 
+## Migrations
+
+The writer applies missing migrations one by one, each in a transaction with its record in `fanout.migrations`. The
+record holds a hash of the SQL, so an edited migration is noticed. It is an ordinary table: a restore rewinds it and an
+export includes it.
+
+The store keeps a copy of those hashes. A Worker asks the store once per database, and again whenever Cloudflare starts
+a new copy of the Worker, so checking never starts Postgres. The copy is rewound by a restore too. `restore()` then
+applies the migrations again, because running Workers believe that they are in place. That only works if the
+connection it is called on has the `migrations` option.
+
 ## Postgres clients
 
 `accept()` hands a WebSocket to the writer, which speaks Postgres's own protocol over it. Postgres has one session here,

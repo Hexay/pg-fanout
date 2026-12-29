@@ -1,13 +1,7 @@
 {
+  // `pg-fanout init` adds the rest.
   "name": "pg-fanout-package-test",
   "main": "worker.ts",
-  "compatibility_date": "2026-10-01",
-  "durable_objects": {
-    "bindings": [
-      { "name": "PG_STORE", "class_name": "PgStore" },
-      { "name": "PG_WRITER", "class_name": "PgWriter" },
-      { "name": "PG_READER", "class_name": "PgReader" }
-    ]
-  },
-  "migrations": [{ "tag": "pg-fanout-1", "new_sqlite_classes": ["PgStore", "PgWriter", "PgReader"] }]
+  // The oldest date that works, and no Node.js compatibility.
+  "compatibility_date": "2024-04-03"
 }

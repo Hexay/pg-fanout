@@ -3,8 +3,6 @@ import { integer, jsonb, numeric, pgTable, serial, text, timestamp } from "drizz
 import { connect, type PgBindings, PgError } from "pg-fanout";
 import { drizzle } from "pg-fanout/drizzle";
 
-export { PgReader, PgStore, PgWriter } from "pg-fanout";
-
 const people = pgTable("people", {
   id: serial().primaryKey(),
   name: text().notNull().unique(),
@@ -111,6 +109,42 @@ async function plainSql(env: PgBindings): Promise<Check[]> {
   ];
 }
 
+async function migrations(env: PgBindings): Promise<Check[]> {
+  const first = "create table item (id serial primary key); insert into item default values";
+  const second = "alter table item add column label text default 'new'";
+  const open = (list: string[], name = "migrated") => connect(env, name, { migrations: list, maxStaleMs: 60_000 });
+  const read = async (db: ReturnType<typeof connect>) => (await db.query("select * from item")).rows;
+  const together = await Promise.all(Array.from({ length: 5 }, () => read(open([first]))));
+  const upgraded = await read(open([first, second]));
+  const older = await read(open([first]));
+  const message = (promise: Promise<unknown>) => promise.then(() => "no error", (error) => (error as Error).message.split(";")[0]);
+  const edited = await message(read(open([`${first}, (default)`])));
+  const broken = await message(read(open([first, second, "select 1/0"])));
+  const inTransaction = await open([first], "migrated-tx").transaction(async (tx) => (await tx.query("select id from item")).rows);
+  const orm = await drizzle(open([first], "migrated-orm")).execute(sql`select id from item`);
+  return [
+    ["migrations run once, however many ask", together, Array(5).fill([{ id: 1 }])],
+    ["a new migration reaches a reader that may be stale", upgraded, [{ id: 1, label: "new" }]],
+    ["older code still works", older, [{ id: 1, label: "new" }]],
+    ["an edited migration", edited, "migration 1 was changed after it was applied"],
+    ["a broken migration", broken, "migration 3 failed: division by zero"],
+    ["migrations before a transaction and Drizzle", [inTransaction, orm], [[{ id: 1 }], [{ id: 1 }]]],
+  ];
+}
+
+async function missingBinding(env: PgBindings): Promise<Check[]> {
+  const { PG_STORE, PG_WRITER } = env;
+  const failure = (bindings: unknown) => {
+    try {
+      return connect(bindings as PgBindings, "x") && "no error";
+    } catch (error) {
+      return (error as Error).message.split(".")[0];
+    }
+  };
+  const problem = "connect() found no Durable Object binding for";
+  return [["missing bindings are named", [failure({ PG_STORE, PG_WRITER }), failure(undefined)], [`${problem} PG_READER`, `${problem} PG_STORE, PG_WRITER, PG_READER`]]];
+}
+
 async function contention(env: PgBindings): Promise<Check[]> {
   const db = connect(env, "contention");
   await db.exec("create table counter (n int); insert into counter values (0)");
@@ -158,7 +192,7 @@ async function orm(env: PgBindings): Promise<Check[]> {
 export default {
   async fetch(request, env) {
     if (new URL(request.url).pathname === "/postgres") return connect(env, "psql").accept(request, { password: "secret" });
-    const checks = (await Promise.all([plainSql(env), contention(env), orm(env), crashes(env)])).flat();
+    const checks = (await Promise.all([plainSql(env), contention(env), orm(env), crashes(env), migrations(env), missingBinding(env)])).flat();
     return Response.json(checks.map(([name, actual, expected]) => ({ name, actual: JSON.stringify(actual), expected: JSON.stringify(expected) })));
   },
 } satisfies ExportedHandler<Env>;

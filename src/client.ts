@@ -1,4 +1,5 @@
-import type { PgBindings } from "./bindings.ts";
+import { checkBindings, type PgBindings } from "./bindings.ts";
+import { ensureMigrated, forgetMigrated } from "./migrated.ts";
 import type { PgErrorFields, Statement } from "./protocol.ts";
 import type { RestorePoint } from "./restore.ts";
 import { MAIN_WRITER, PASSWORD_HEADER } from "./settings.ts";
@@ -17,6 +18,11 @@ export interface ConnectOptions {
   atLeast?: number;
   /** `"copy"`: readers keep all data (default). `"on-demand"`: they fetch table pages when a query needs them. */
   storage?: "copy" | "on-demand";
+  /**
+   * SQL that creates and changes the tables, oldest first. Whatever a database lacks is applied before it is first used,
+   * each entry in a transaction of its own. Only ever add to the end.
+   */
+  migrations?: readonly string[];
 }
 
 export interface QueryResult<T> {
@@ -67,11 +73,13 @@ interface RemoteTransaction extends Disposable {
 interface RemoteWriter {
   write(statement: Statement): Promise<Reply>;
   begin(): Promise<RemoteTransaction>;
+  migrate(migrations: readonly string[]): Promise<Omit<Reply, "rows">>;
   restore(to: RestorePoint): Promise<{ version: number; undo: string; at?: number }>;
   fetch(request: Request): Promise<Response>;
 }
 interface RemoteStore {
   bookmark(): Promise<string>;
+  versionWith(hashes: string[]): Promise<number | undefined>;
 }
 interface RemoteReader {
   read(statement: Statement, freshness: { atLeast: number; maxStaleMs: number }): Promise<Reply>;
@@ -95,6 +103,7 @@ export class Database implements Queryable {
   private seen: number;
 
   constructor(bindings: PgBindings, name: string, options: ConnectOptions = {}) {
+    checkBindings(bindings);
     if (!name || name.includes("/")) throw new Error(`not a database name: "${name}"`);
     this.bindings = bindings;
     this.name = name;
@@ -109,6 +118,7 @@ export class Database implements Queryable {
 
   /** Runs one statement: on a reader if it only reads, otherwise on the writer. */
   async query<T = Row>(sql: string, params: unknown[] = [], options: QueryOptions = {}): Promise<QueryResult<T>> {
+    await this.prepare();
     const statement = { sql, params, ...options };
     if (!MAY_READ.test(sql)) return this.write(statement);
     const reply = await this.read(statement);
@@ -117,7 +127,8 @@ export class Database implements Queryable {
   }
 
   /** Runs any number of statements on the writer, separated by semicolons, and returns the last one's rows. */
-  exec<T = Row>(sql: string): Promise<QueryResult<T>> {
+  async exec<T = Row>(sql: string): Promise<QueryResult<T>> {
+    await this.prepare();
     return this.write({ sql });
   }
 
@@ -126,6 +137,7 @@ export class Database implements Queryable {
    * it short; after 5 seconds without a query it is rolled back.
    */
   async transaction<T>(run: (tx: Queryable) => Promise<T>): Promise<T> {
+    await this.prepare();
     using transaction = await this.writer().begin();
     const query = async <R = Row>(sql: string, params: unknown[] = [], options: QueryOptions = {}) => {
       return { rows: rowsOf<R>(await transaction.run({ sql, params, ...options })), version: this.seen };
@@ -145,18 +157,21 @@ export class Database implements Queryable {
 
   /** Marks this moment, for `restore`. Cheap enough to do before every migration. */
   bookmark(): Promise<string> {
-    return (this.bindings.PG_STORE.getByName(this.name) as RemoteStore).bookmark();
+    return this.store().bookmark();
   }
 
   /**
    * Takes the whole database back to a time in the past 30 days, or to a bookmark. Everything committed since is
    * lost, unless the returned `undo` bookmark is restored in turn. Only works when deployed, not in `wrangler dev`.
    * A bookmark is exact. While writes follow each other closely, a time is only good to about 10 seconds: you get a
-   * state no newer than you asked for, and `at` tells which.
+   * state no newer than you asked for, and `at` tells which. Migrations made since are applied again.
    */
   async restore(to: RestorePoint): Promise<{ undo: string; at?: Date }> {
     const { version, undo, at } = await this.writer().restore(to);
     this.see(version);
+    forgetMigrated(this.bindings.PG_WRITER, this.name);
+    // Failing here would lose `undo`. The next query tries again, and reports it.
+    await this.prepare().catch(() => {});
     return { undo, ...(at !== undefined && { at: new Date(at) }) };
   }
 
@@ -164,7 +179,8 @@ export class Database implements Queryable {
    * The whole database as SQL that psql, PGlite or `exec` can run. Complete only if it ends with "-- Export complete".
    * A reader of its own makes it, so queries do not wait, but the first export writes a full copy of the database.
    */
-  export(): Promise<ReadableStream<Uint8Array>> {
+  async export(): Promise<ReadableStream<Uint8Array>> {
+    await this.prepare();
     const exporter = this.bindings.PG_READER.getByName(`${this.name}/r:export`) as RemoteReader;
     return exporter.export({ atLeast: this.seen, maxStaleMs: 0 });
   }
@@ -176,7 +192,20 @@ export class Database implements Queryable {
   async accept(request: Request, { password }: { password: string }): Promise<Response> {
     if (!password) throw new Error("accept() needs a password");
     if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") return new Response("this address is for Postgres clients, over a WebSocket", { status: 426 });
+    await this.prepare();
     return this.writer().fetch(new Request("https://writer/", { headers: { upgrade: "websocket", [PASSWORD_HEADER]: encodeURIComponent(password) } }));
+  }
+
+  /** Applies missing migrations, and makes sure that no reader answers from before them. */
+  private async prepare() {
+    const { migrations } = this.options;
+    if (!migrations?.length) return;
+    const apply = async () => {
+      const { version, error } = await this.writer().migrate(migrations);
+      if (error) throw new PgError(error);
+      return version;
+    };
+    this.see(await ensureMigrated(this.bindings.PG_WRITER, this.name, migrations, { check: (hashes) => this.store().versionWith(hashes), apply }));
   }
 
   private async write<T>(statement: Statement): Promise<QueryResult<T>> {
@@ -199,6 +228,10 @@ export class Database implements Queryable {
   private see(version: number) {
     this.seen = Math.max(this.seen, version);
     return version;
+  }
+
+  private store() {
+    return this.bindings.PG_STORE.getByName(this.name) as RemoteStore;
   }
 
   private writer(): RemoteWriter {

@@ -9,3 +9,10 @@ export interface PgBindings {
   PG_WRITER: Namespace;
   PG_READER: Namespace;
 }
+
+const NAMES = ["PG_STORE", "PG_WRITER", "PG_READER"] as const;
+
+export function checkBindings(bindings: PgBindings) {
+  const missing = NAMES.filter((name) => typeof bindings?.[name]?.getByName !== "function");
+  if (missing.length) throw new Error(`connect() found no Durable Object binding for ${missing.join(", ")}. Pass it \`env\`, and run "npx pg-fanout init" to add the bindings.`);
+}

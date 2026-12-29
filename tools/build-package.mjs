@@ -31,6 +31,15 @@ const assets = {
   },
 };
 
+/** Emscripten and PGlite import these for Node. A Worker without `nodejs_compat` cannot, and never runs that code. */
+const withoutNode = {
+  name: "without-node",
+  setup: (b) => {
+    b.onResolve({ filter: /^(node:.*|fs|fs\/promises|path|module|url|crypto|ws|child_process)$/ }, ({ path }) => ({ path, namespace: "without-node" }));
+    b.onLoad({ filter: /.*/, namespace: "without-node" }, () => ({ contents: "module.exports = {};", loader: "js" }));
+  },
+};
+
 rmSync(dist, { recursive: true, force: true });
 mkdirSync(dist);
 await build({
@@ -42,11 +51,11 @@ await build({
   target: "es2022",
   minifySyntax: true,
   minifyWhitespace: true,
-  external: ["cloudflare:workers", "drizzle-orm", "drizzle-orm/*", "fs", "path", "module", "url", "crypto", "ws", "child_process", "node:*"],
+  external: ["cloudflare:workers", "drizzle-orm", "drizzle-orm/*"],
   // Emscripten needs a URL here; Workers leave import.meta.url undefined.
   define: { "import.meta.url": '"file:///pglite/index.js"' },
   logLevel: "warning",
-  plugins: [assets],
+  plugins: [assets, withoutNode],
 });
 
 // Only what the runtime provides: the types of this repo's own Worker would drag its sources in.
