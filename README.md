@@ -9,20 +9,27 @@ Storage is separate from compute, so you add read capacity by adding readers.
 
 ## Install
 
+In the folder of a [Cloudflare Worker](https://developers.cloudflare.com/workers/get-started/guide/):
+
 ```sh
 npm install pg-fanout
+npx pg-fanout init
 ```
 
-Export the three Durable Objects from your Worker, and connect to a database by name:
+`init` shows what it will add before it changes anything: three Durable Object bindings in your wrangler configuration,
+and one export in your Worker. To do it by hand, see [manual setup](docs/manual-setup.md).
+
+Then connect to a database by name. It is created the first time you use it:
 
 ```ts
 import { connect } from "pg-fanout";
-export { PgReader, PgStore, PgWriter } from "pg-fanout";
+export { PgReader, PgStore, PgWriter } from "pg-fanout"; // added by init
+
+const migrations = ["create table visits (id serial primary key, path text)"];
 
 export default {
   async fetch(request, env) {
-    const db = connect(env, "my-database");
-    await db.exec("create table if not exists visits (id serial primary key, path text)");
+    const db = connect(env, "my-database", { migrations });
     await db.query("insert into visits (path) values ($1)", [new URL(request.url).pathname]);
     const { rows } = await db.query("select path, count(*)::int as n from visits group by path");
     return Response.json(rows);
@@ -30,20 +37,7 @@ export default {
 };
 ```
 
-Add the bindings to `wrangler.jsonc`:
-
-```jsonc
-"durable_objects": {
-  "bindings": [
-    { "name": "PG_STORE", "class_name": "PgStore" },
-    { "name": "PG_WRITER", "class_name": "PgWriter" },
-    { "name": "PG_READER", "class_name": "PgReader" }
-  ]
-},
-"migrations": [{ "tag": "pg-fanout-1", "new_sqlite_classes": ["PgStore", "PgWriter", "PgReader"] }]
-```
-
-Then `npx wrangler dev` or `npx wrangler deploy`. A database is created the first time its name is used.
+Run it with `npx wrangler dev`, and put it online with `npx wrangler deploy`.
 
 ## Usage
 
@@ -55,10 +49,36 @@ Then `npx wrangler dev` or `npx wrangler deploy`. A database is created the firs
 | `db.bookmark()`, `db.restore(to)` | Marks a moment, and takes the database back to a bookmark or a time |
 | `db.export()` | Streams the whole database as SQL |
 | `db.accept(request, { password })` | Lets a Postgres client connect |
-| `connect(env, name, options)` | Options: `readers`, `region`, `maxStaleMs`, `atLeast`, `storage` |
+| `connect(env, name, options)` | Options: `migrations`, `readers`, `region`, `maxStaleMs`, `atLeast`, `storage` |
 
 By default every read sees every earlier commit. Set `maxStaleMs` to allow slightly older answers and save a round trip.
 Failed statements throw a `PgError` with the usual Postgres `code`, such as `23505`.
+
+### Migrations
+
+`migrations` is a list of SQL, oldest first. Each database applies what it lacks before it is first used, so a thousand
+databases need no more work than one. To change your tables, add to the end:
+
+```ts
+const migrations = [
+  "create table notes (id serial primary key, body text not null)",
+  "alter table notes add column pinned boolean not null default false",
+];
+```
+
+- Each one runs once, in a transaction of its own. If it fails, it is rolled back and the query that needed it throws.
+- Never edit one that has been applied. pg-fanout notices, and refuses.
+- Old code may still be running while a new version deploys, so add columns before you use them and drop them later.
+
+The SQL can also come from files, such as those `drizzle-kit generate` writes:
+
+```ts
+import first from "../drizzle/0000_first.sql";
+import second from "../drizzle/0001_second.sql";
+const migrations = [first, second];
+```
+
+TypeScript learns what those are from `npx wrangler types`.
 
 ### Postgres clients
 
@@ -98,7 +118,8 @@ return new Response(await db.export());               // SQL for psql, PGlite or
 ```
 
 You can go back up to 30 days. Restoring to a time can land up to about 10 seconds early while the database is busy;
-a bookmark is exact. Restoring uses Cloudflare's point-in-time recovery, so it only works when deployed.
+a bookmark is exact. Migrations made since then are applied again. Restoring uses Cloudflare's point-in-time recovery,
+so it only works when deployed.
 
 ### Vector search
 
@@ -110,10 +131,10 @@ a bookmark is exact. Restoring uses Cloudflare's point-in-time recovery, so it o
 import { connect } from "pg-fanout";
 import { drizzle } from "pg-fanout/drizzle";
 
-const db = drizzle(connect(env, "my-database"), { schema });
+const db = drizzle(connect(env, "my-database", { migrations }), { schema });
 ```
 
-Transactions, savepoints and relational queries work.
+Transactions, savepoints and relational queries work. See [migrations](#migrations) for using drizzle-kit's files.
 
 ### Example app
 

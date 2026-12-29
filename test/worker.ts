@@ -28,6 +28,7 @@ function authorized(request: Request, env: Env) {
  * GET  /:db/export                          -> SQL
  * GET  /:db/bookmark                        -> a bookmark
  * POST /:db/w/restore  bookmark, or ms since 1970 -> { version, undo }
+ * POST /:db/migrated  { migrations, sql, restore? } -> what a user of connect() gets, after going back to a bookmark if given
  * GET  /:db/postgres, a WebSocket           -> Postgres's own protocol; the password is API_TOKEN
  * GET  /:db/stats                           -> { head, folded, foldedPages, logBytes, bytes, rowsWritten }
  */
@@ -37,6 +38,12 @@ async function route(request: Request, env: Env): Promise<unknown> {
   if (target === "stats") return env.PG_STORE.getByName(database!).stats();
   if (target === "export") return new Response(await env.PG_READER.getByName(`${database}/r:export`).export({ maxStaleMs: 0 }));
   if (target === "bookmark") return env.PG_STORE.getByName(database!).bookmark();
+  if (target === "migrated") {
+    const { migrations, sql, restore } = await request.json<{ migrations: string[]; sql: string; restore?: string }>();
+    const db = connect(env, database!, { migrations });
+    if (restore) await db.restore(restore);
+    return db.query(sql);
+  }
   const name = `${database}/${target}`;
   const at = (url.searchParams.get("at") ?? undefined) as CrashPoint | undefined;
   if (target.startsWith("w")) {

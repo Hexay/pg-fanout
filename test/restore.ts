@@ -83,6 +83,24 @@ async function checkAll(context: string, atLeast: number) {
   for (const reader of READERS) assert.deepEqual((await ask(`${reader}?atLeast=${atLeast}`, CHECK)).body.rows[0], expected(), `${reader}, ${context}`);
 }
 
+/** Going back to before a migration must not leave the database without it. */
+async function restoreMigrations() {
+  const name = `${db}m`;
+  const [first, second] = ["create table t (id int); insert into t values (1)", "alter table t add column note text default 'x'"];
+  const ask = async (migrations: string[], restore?: string) => {
+    const reply = await api.post(`${name}/migrated`, JSON.stringify({ migrations, sql: "select * from t", restore }));
+    assert.ok(reply.ok, reply.body.error);
+    return reply.body.rows;
+  };
+  assert.deepEqual(await ask([first]), [{ id: 1 }]);
+  const bookmark = (await api.request("GET", `${name}/bookmark`)).body as string;
+  assert.deepEqual(await ask([first, second]), [{ id: 1, note: "x" }]);
+  assert.deepEqual(await ask([first], bookmark), [{ id: 1 }]);
+  assert.deepEqual(await ask([first, second]), [{ id: 1, note: "x" }]);
+  assert.deepEqual(await ask([first, second], bookmark), [{ id: 1, note: "x" }]);
+  console.log("migrations are applied again after a restore");
+}
+
 /** Reads all the time. A snapshot may be old, but never a mix. */
 async function watch(reader: string, stopped: () => boolean) {
   while (!stopped()) {
@@ -128,6 +146,7 @@ try {
       console.log(`round ${round}: restored in ${Math.round(ms)} ms, now version ${version}`);
     }
     await restoreByTime();
+    await restoreMigrations();
   } finally {
     stop = true;
     await Promise.all(watchers);

@@ -42,6 +42,7 @@ try {
   writeFileSync(join(project, "package.json"), JSON.stringify({ private: true, type: "module" }));
   writeFileSync(join(project, "tsconfig.json"), JSON.stringify(TSCONFIG));
   run("npm", ["install", "--silent", "--prefer-offline", `./${tarball}`, "drizzle-orm", "wrangler", "typescript@5"]);
+  run("npx", ["pg-fanout", "init", "--yes"]);
   run("npx", ["wrangler", "types"]);
   // Drizzle's own type files do not pass a strict check, so only errors outside them count.
   const { stdout } = spawnSync("npx", ["tsc", "-p", "."], { cwd: project, encoding: "utf8" });

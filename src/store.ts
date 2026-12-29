@@ -2,6 +2,7 @@ import { DurableObject } from "cloudflare:workers";
 import template from "../engine/template.bin";
 import type { PgBindings } from "./bindings";
 import { decodeDelta, type Delta, type PageRange } from "./delta";
+import { MigrationNote } from "./migrations";
 import type { RecoveryPoint } from "./recovery-points";
 import type { RestoreNote, TimeTravel } from "./restore";
 import { FOLD_LIMITS, MAIN_WRITER } from "./settings";
@@ -21,6 +22,7 @@ async function readTemplate(): Promise<Delta> {
 export class PageStore extends DurableObject<PgBindings> {
   private log: VersionLog;
   private sql: DurableSql;
+  private migrationNote: MigrationNote;
   private folding = false;
   private restoring = false;
 
@@ -28,6 +30,7 @@ export class PageStore extends DurableObject<PgBindings> {
     super(ctx, env);
     this.sql = new DurableSql(ctx.storage);
     this.log = new VersionLog(this.sql);
+    this.migrationNote = new MigrationNote(this.sql);
     ctx.blockConcurrencyWhile(async () => {
       if (this.log.head() === 0) {
         this.log.publish(TEMPLATE_EPOCH, 0, await readTemplate());
@@ -58,6 +61,17 @@ export class PageStore extends DurableObject<PgBindings> {
     const version = this.log.publish(epoch, base, delta);
     this.foldSoon();
     return { version, before };
+  }
+
+  /** From a writer that another has replaced, the note could be about commits that a restore has undone. */
+  noteMigrations(epoch: number, hashes: string[]) {
+    this.refuseWhileRestoring();
+    if (epoch === this.log.epoch()) this.migrationNote.write(hashes);
+  }
+
+  /** The newest version, if it is known to have these migrations. */
+  versionWith(hashes: string[]) {
+    return this.migrationNote.covers(hashes) ? this.log.head() : undefined;
   }
 
   /** The way back to the present state. */

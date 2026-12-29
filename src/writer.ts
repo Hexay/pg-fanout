@@ -5,6 +5,7 @@ import { Connections } from "./connections";
 import { Replica, type Vitals } from "./replica";
 import { type RecoveryPoint, RecoveryPoints } from "./recovery-points";
 import type { RestoreNote, RestorePoint } from "./restore";
+import { applyMigrations, hashesOf } from "./migrations";
 import { CHECKPOINT_AFTER_WAL_BYTES, LARGEST_COMMIT_PAGES, PAGES_PER_CALL } from "./settings";
 import type { PgErrorFields, Rows, Statement } from "./protocol";
 import { pgErrorFields, runStatement } from "./statement";
@@ -58,6 +59,17 @@ export class Writer extends Replica {
       }
       // Even after an error: an earlier statement in the request may have committed.
       return { rows, error, ...(await this.publish(pg)), ...this.vitals() };
+    });
+  }
+
+  migrate(migrations: readonly string[]): Promise<{ version: number; error?: PgErrorFields }> {
+    return this.exclusive(async () => {
+      const pg = this.pg ?? (await this.takeOver());
+      await this.connections.pause(pg);
+      const hashes = await hashesOf(migrations);
+      const error = await applyMigrations(pg, migrations, hashes, () => this.publish(pg));
+      if (!error) await this.store.noteMigrations(this.epoch, hashes);
+      return { version: this.base.version(), error };
     });
   }
 
