@@ -2,22 +2,14 @@ import { desc, eq } from "drizzle-orm";
 import { connect } from "pg-fanout";
 import { drizzle } from "pg-fanout/drizzle";
 import { page } from "./page";
-import { MIGRATION, notes } from "./schema";
+import { migrations, notes } from "./schema";
 
 export { PgReader, PgStore, PgWriter } from "pg-fanout";
 
 const TEAM = /^[a-z0-9-]{1,40}$/;
-const migrated = new Set<string>();
 
 /** Each team has a Postgres of its own. It is created the first time someone uses it. */
-async function openTeam(env: Env, team: string) {
-  const client = connect(env, `team-${team}`);
-  if (!migrated.has(team)) {
-    await client.exec(MIGRATION);
-    migrated.add(team);
-  }
-  return drizzle(client);
-}
+const openTeam = (env: Env, team: string) => drizzle(connect(env, `team-${team}`, { migrations }));
 
 export default {
   async fetch(request, env) {
@@ -26,7 +18,7 @@ export default {
     if (!team) return Response.redirect(`${url.origin}/demo`, 302);
     if (!TEAM.test(team)) return new Response("Team names use a-z, 0-9 and dashes.", { status: 404 });
 
-    const db = await openTeam(env, team);
+    const db = openTeam(env, team);
     if (request.method === "POST") {
       const form = await request.formData();
       const body = String(form.get("body") ?? "").trim().slice(0, 500);
