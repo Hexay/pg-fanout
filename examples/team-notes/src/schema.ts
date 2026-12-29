@@ -8,10 +8,11 @@ export const notes = pgTable("notes", {
 
 export type Note = typeof notes.$inferSelect;
 
-/** Safe to run again. */
-export const MIGRATION = `
-  create table if not exists notes (
+/** Oldest first. To change the tables, add to the end. */
+export const migrations = [
+  `create table if not exists notes (
     id serial primary key,
     body text not null,
     created_at timestamptz not null default now()
-  )`;
+  )`,
+];
